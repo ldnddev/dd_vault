@@ -19,7 +19,8 @@
 #   REPO        git URL (default: https://github.com/ldnddev/dd_vault)
 #   INSTALL_GUI set to 1 for the same result as --both
 #
-# On Linux, install writes a desktop launcher for each binary it installs.
+# On Linux, install writes a desktop launcher for each binary it installs
+# and copies the shared dd_vault icon into the hicolor icon theme.
 # --uninstall asks which programs to remove, then leaves vaults and ldnddev
 # config alone. Pass the same PREFIX, BIN_DIR, and XDG_DATA_HOME you used
 # to install. With no terminal to answer, install selects the terminal app
@@ -123,6 +124,63 @@ apps_dir() {
   esac
 }
 
+# Same rules as apps_dir, for the shared hicolor icon.
+icons_dir() {
+  if [[ -n "${XDG_DATA_HOME:-}" ]]; then
+    printf '%s/icons/hicolor\n' "$XDG_DATA_HOME"
+    return
+  fi
+  case "$PREFIX" in
+    "$HOME" | "$HOME"/*)
+      printf '%s/.local/share/icons/hicolor\n' "$HOME"
+      ;;
+    *)
+      printf '%s/share/icons/hicolor\n' "$PREFIX"
+      ;;
+  esac
+}
+
+# gtk-update-icon-cache refuses a dir with no index.theme. Never fail install.
+update_icon_cache() {
+  local root=$1
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "$root/index.theme" ]]; then
+    gtk-update-icon-cache -f -t "$root" >/dev/null 2>&1 || true
+  fi
+}
+
+# $1 is the directory that holds dd_vault.svg and png/{48,256,512}/.
+install_icons() {
+  local src=$1
+  local root sz
+  root="$(icons_dir)"
+  [[ -f "$src/dd_vault.svg" ]] || die "missing icon $src/dd_vault.svg"
+  for sz in 48 256 512; do
+    [[ -f "$src/png/$sz/dd_vault.png" ]] || die "missing icon $src/png/$sz/dd_vault.png"
+    install -Dm644 "$src/png/$sz/dd_vault.png" "$root/${sz}x${sz}/apps/dd_vault.png"
+  done
+  install -Dm644 "$src/dd_vault.svg" "$root/scalable/apps/dd_vault.svg"
+  update_icon_cache "$root"
+  say "Icons $root"
+}
+
+remove_icons() {
+  local root sz path
+  root="$(icons_dir)"
+  for sz in 48 256 512; do
+    path="$root/${sz}x${sz}/apps/dd_vault.png"
+    if [[ -e "$path" || -L "$path" ]]; then
+      rm -f -- "$path"
+      say "Removed $path"
+    fi
+  done
+  path="$root/scalable/apps/dd_vault.svg"
+  if [[ -e "$path" || -L "$path" ]]; then
+    rm -f -- "$path"
+    say "Removed $path"
+  fi
+  update_icon_cache "$root"
+}
+
 # Quote one Exec argument. A literal % is %%.
 desktop_quote() {
   local s=$1
@@ -148,6 +206,7 @@ write_desktop() {
     printf '%s\n' "Comment=${comment}"
     printf '%s\n' "Exec=${exec_q}"
     printf '%s\n' "TryExec=${bin}"
+    printf '%s\n' "Icon=dd_vault"
     printf '%s\n' "Terminal=${terminal}"
     printf '%s\n' "Categories=Utility;TextEditor;"
     printf '%s\n' "Keywords=markdown;notes;vault;"
@@ -160,6 +219,7 @@ write_desktop() {
 }
 
 install_launchers() {
+  local src=$1
   if ! on_linux; then
     say "Desktop launchers are written on Linux. Skipped on $(uname -s)."
     return 0
@@ -167,6 +227,7 @@ install_launchers() {
   local dir
   dir="$(apps_dir)"
   mkdir -p "$dir"
+  install_icons "$src/assets/icons"
   if [[ -x "$BIN_DIR/dd_vault" ]]; then
     write_desktop \
       "$dir/dd_vault.desktop" \
@@ -303,6 +364,22 @@ uninstall() {
       removed=1
     fi
   done
+  # TUI and GUI share one icon. Keep it while either launcher remains.
+  if on_linux; then
+    local adir idir
+    adir="$(apps_dir)"
+    idir="$(icons_dir)"
+    if [[ ! -e "$adir/dd_vault.desktop" && ! -L "$adir/dd_vault.desktop" \
+       && ! -e "$adir/dd_vault-gui.desktop" && ! -L "$adir/dd_vault-gui.desktop" ]]; then
+      if [[ -e "$idir/scalable/apps/dd_vault.svg" || -L "$idir/scalable/apps/dd_vault.svg" \
+         || -e "$idir/48x48/apps/dd_vault.png" || -L "$idir/48x48/apps/dd_vault.png" \
+         || -e "$idir/256x256/apps/dd_vault.png" || -L "$idir/256x256/apps/dd_vault.png" \
+         || -e "$idir/512x512/apps/dd_vault.png" || -L "$idir/512x512/apps/dd_vault.png" ]]; then
+        remove_icons
+        removed=1
+      fi
+    fi
+  fi
   if [[ "$removed" -eq 0 ]]; then
     say "No matching binaries or launchers found."
   fi
@@ -384,7 +461,7 @@ main() {
   fi
 
   build_and_install "$src" "$target"
-  install_launchers
+  install_launchers "$src"
 
   if { [[ "$target" != gui ]] && ! command -v dd_vault >/dev/null 2>&1; } \
     || { [[ "$target" != tui ]] && ! command -v dd_vault-gui >/dev/null 2>&1; }; then
