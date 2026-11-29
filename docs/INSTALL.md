@@ -72,7 +72,7 @@ On Debian and Ubuntu the window needs `libvulkan1` and a driver such as `mesa-vu
 
 On Linux the installer writes a desktop file for each of these binaries that is already in the binary directory. A later run that installs one program still refreshes the other launcher when that other binary is already there.
 
-User installs publish those files in `${XDG_DATA_HOME:-~/.local/share}/applications`. A prefix outside `$HOME` (for example `/usr/local`) uses `$PREFIX/share/applications`. The terminal launcher sets `Terminal=true`. The window launcher sets `Terminal=false` and `StartupWMClass=dev.ldnddev.dd_vault`. macOS skips the desktop files.
+User installs publish those files in `${XDG_DATA_HOME:-~/.local/share}/applications`. A prefix outside `$HOME` (for example `/usr/local`) uses `$PREFIX/share/applications`. Both launchers set `Icon=dd_vault` (a name, not a path) and share one icon: the installer copies `assets/icons/dd_vault.svg` plus 48, 256, and 512 PNG sizes into the matching hicolor directory (`${XDG_DATA_HOME:-~/.local/share}/icons/hicolor`, or `$PREFIX/share/icons/hicolor` when the prefix is outside `$HOME`). `gtk-update-icon-cache` runs only if that hicolor directory already has an `index.theme`. The terminal launcher sets `Terminal=true`. The window launcher sets `Terminal=false` and `StartupWMClass=dev.ldnddev.dd_vault`. macOS skips the desktop files and the icon files.
 
 ## Uninstall
 
@@ -99,6 +99,6 @@ Skip the question:
 curl -fsSL https://raw.githubusercontent.com/ldnddev/dd_vault/main/install.sh | bash -s -- --uninstall --gui
 ```
 
-Each choice removes that program's binary and its desktop file. Missing files are skipped. Use the same `PREFIX`, `BIN_DIR`, and `XDG_DATA_HOME` as the install. Vaults and `~/.config/ldnddev` stay.
+Each choice removes that program's binary and its desktop file. When neither launcher remains, the four icon files are removed too, and the same guarded icon-cache update runs. Missing files are skipped. Use the same `PREFIX`, `BIN_DIR`, and `XDG_DATA_HOME` as the install. Vaults and `~/.config/ldnddev` stay.
 
 The tutorial screenshots are the terminal app: https://ldnddev.github.io/dd_vault/
