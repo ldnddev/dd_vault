@@ -11,7 +11,7 @@ use crate::app::{
 use crate::theme::AppTheme;
 use crate::toasts::ToastLevel;
 use crate::watch::is_watch_content_kind;
-use dd_vault_core::{init, Paths, Registry, ReindexReport, Vault, VaultEntry};
+use dd_vault_core::{init, FileHit, Paths, Registry, ReindexReport, Vault, VaultEntry};
 use notify::event::{AccessKind, AccessMode, DataChange, EventKind, ModifyKind};
 use std::time::Duration;
 
@@ -219,11 +219,11 @@ fn footer_follows_pane_mode_and_leader() {
     let mut app = chrome_app();
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  <Space>vv: Open vault  Ctrl+Q: Quit"
+        "F1: Settings  c: Create vault  o: Open vault  Ctrl+Q: Quit"
     );
     assert_eq!(
         app.footer_hint(70),
-        "F1:Settings  <Space>vv: Open vault  ^Q:Quit"
+        "F1:Settings  c: Create vault  o: Open vault  ^Q:Quit"
     );
 
     app.vault = Some(Vault {
@@ -241,6 +241,11 @@ fn footer_follows_pane_mode_and_leader() {
     );
 
     app.pane = Pane::Editor;
+    assert_eq!(
+        app.footer_hint(120),
+        "F1: Settings  n: New note  t: Today's note  i: Insert  Ctrl+Q: Quit"
+    );
+    app.editor.rel = Some("notes/a.md".into());
     assert_eq!(
         app.footer_hint(120),
         "F1: Settings  i: Insert  :w: Save  gf: Follow  Ctrl+Q: Quit"
@@ -1282,6 +1287,11 @@ fn palette_opens_on_space_space() {
     }
     send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
+        matches!(app.modal, Some(Modal::Confirm { .. })),
+        "daily from the palette names the file before creating it"
+    );
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(
         app.editor
             .rel
             .as_deref()
@@ -1297,6 +1307,23 @@ fn space_nd_opens_daily() {
     send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
     send_key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
     send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    match &app.modal {
+        Some(Modal::Confirm { message, .. }) => {
+            assert!(message.contains("notes/daily/"), "{message}");
+            assert!(message.contains(".md"), "{message}");
+        }
+        other => panic!("daily should confirm before creating, got {other:?}"),
+    }
+    let root = app.vault.as_ref().unwrap().root.clone();
+    assert!(
+        !root.join("notes/daily").read_dir().unwrap().any(|ent| {
+            ent.ok()
+                .and_then(|ent| ent.path().extension().map(|ext| ext == "md"))
+                .unwrap_or(false)
+        }),
+        "daily file must not exist before confirm"
+    );
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     let rel = app.editor.rel.clone().expect("daily");
     assert!(rel.contains("daily"), "{rel}");
     assert!(rel.ends_with(".md"), "{rel}");
@@ -2793,4 +2820,256 @@ fn config_preview_applies_when_no_session() {
     app.paths = Some(Paths::new(dir.path().join("cfg")));
     app.set_open_vault(vault);
     assert!(!app.preview_visible);
+}
+
+fn type_str(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        send_key(app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn first_launch_creates_a_vault_and_reopens_the_note() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.apply_initial_vault(None);
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("Create vault"), "{text}");
+    assert!(text.contains("Open existing vault"), "{text}");
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    assert!(matches!(app.modal, Some(Modal::VaultPicker { selected: 1 })));
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    assert!(matches!(app.modal, Some(Modal::VaultPicker { selected: 0 })));
+
+    let dest = dir.path().join("fresh");
+    send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+    type_str(&mut app, &dest.to_string_lossy());
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    match &app.modal {
+        Some(Modal::Confirm {
+            message,
+            kind: ConfirmKind::MakeVault { create: true, .. },
+        }) => assert!(message.contains(&dest.display().to_string()), "{message}"),
+        other => panic!("create should name the path, got {other:?}"),
+    }
+    assert!(!dest.join(".dd_vault-fresh").exists());
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(app.vault.as_ref().map(|v| v.name.as_str()), Some("fresh"));
+    app.pane = Pane::Editor;
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("New note"), "{text}");
+    assert!(text.contains("Today's note"), "{text}");
+
+    send_key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    type_str(&mut app, "Hello");
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    match &app.modal {
+        Some(Modal::Confirm { message, .. }) => {
+            assert!(message.contains("notes/Hello.md"), "{message}")
+        }
+        other => panic!("new note should name the file, got {other:?}"),
+    }
+    assert!(!dest.join("notes/Hello.md").exists());
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/Hello.md"));
+    assert!(dest.join("notes/Hello.md").is_file());
+    app.save_session();
+
+    let mut again = chrome_app();
+    again.paths = Some(Paths::new(dir.path().join("cfg")));
+    again.registry = Registry::load(again.paths.as_ref().unwrap()).expect("registry");
+    again.apply_initial_vault(None);
+    assert_eq!(again.editor.rel.as_deref(), Some("notes/Hello.md"));
+    assert!(again.editor.text().contains("Hello"), "{}", again.editor.text());
+}
+
+#[test]
+fn opening_a_plain_folder_does_not_init_it() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.apply_initial_vault(None);
+    send_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+    type_str(&mut app, &plain.to_string_lossy());
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    match &app.modal {
+        Some(Modal::Confirm {
+            message,
+            kind: ConfirmKind::MakeVault { create: false, .. },
+        }) => assert!(message.contains(&plain.display().to_string()), "{message}"),
+        other => panic!("open should name the path, got {other:?}"),
+    }
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.vault.is_none());
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::MakeVault { .. },
+                ..
+            })
+        ),
+        "a failed open stays on the confirm"
+    );
+    assert!(!plain.join(".dd_vault-plain").exists());
+    assert!(plain.read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn untitled_draft_survives_cancel_and_saves() {
+    let (dir, mut app) = vault_app();
+    app.pane = Pane::Editor;
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("Untitled"), "{text}");
+    assert!(text.contains('X'), "{text}");
+    assert!(!text.contains("open a note from the tree"), "{text}");
+    let caret = app.editor.cursor_line_col();
+
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Prompt {
+            kind: PromptKind::SaveAs,
+            ..
+        })
+    ));
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!(app.editor.text(), "X");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.cursor_line_col(), caret);
+
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    type_str(&mut app, "First");
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    match &app.modal {
+        Some(Modal::Confirm { message, .. }) => {
+            assert!(message.contains("notes/First.md"), "{message}")
+        }
+        other => panic!("save should name the file, got {other:?}"),
+    }
+    send_key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert_eq!(app.editor.text(), "X");
+    assert!(app.editor.dirty);
+    assert!(!dir.path().join("notes/notes/First.md").exists());
+
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    type_str(&mut app, "First");
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/First.md"));
+    assert!(!app.editor.dirty);
+    let saved = std::fs::read_to_string(dir.path().join("notes/notes/First.md")).unwrap();
+    assert!(saved.contains('X'), "{saved}");
+}
+
+#[test]
+fn narrow_tree_is_a_drawer_until_the_terminal_widens() {
+    let (_dir, mut app) = vault_app();
+    app.pane = Pane::Editor;
+    let wide = buffer_text(&mut app, 80, 24);
+    assert!(app.tree_area.width > 0, "{wide}");
+    assert!(app.editor_area.x > app.tree_area.x);
+
+    app.pane = Pane::Editor;
+    let narrow = buffer_text(&mut app, 79, 24);
+    assert_eq!(app.tree_area.width, 0);
+    assert!(narrow.contains("Space e"), "{narrow}");
+
+    app.pane = Pane::Tree;
+    let drawer = buffer_text(&mut app, 79, 16);
+    assert!(app.tree_area.width > 0);
+    assert!(drawer.contains("notes/"), "{drawer}");
+
+    let _ = buffer_text(&mut app, 60, 16);
+    assert!(app.tree_area.width > 0);
+    assert_eq!(app.editor_area.x, app.tree_area.x);
+
+    app.pane = Pane::Tree;
+    let _ = buffer_text(&mut app, 80, 24);
+    assert!(app.editor_area.x > app.tree_area.x);
+}
+
+#[test]
+fn finder_and_palette_scroll_with_the_selection() {
+    let mut app = chrome_app();
+    let hits: Vec<FileHit> = (0..36)
+        .map(|i| FileHit {
+            path: format!("notes/note-{i:02}.md"),
+            title: format!("note-{i:02}"),
+            snippet: None,
+            heading: None,
+        })
+        .collect();
+    app.modal = Some(Modal::Finder {
+        kind: FinderKind::Files,
+        query: String::new(),
+        cursor: 0,
+        selected: 0,
+        hits,
+    });
+    for _ in 0..19 {
+        send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("note-19"), "{text}");
+    assert!(text.contains("20 of 36"), "{text}");
+    assert!(!text.contains("note-00"), "{text}");
+    let shorter = buffer_text(&mut app, 80, 14);
+    assert!(shorter.contains("note-19"), "{shorter}");
+    assert!(!shorter.contains("note-00"), "{shorter}");
+
+    app.modal = Some(Modal::Finder {
+        kind: FinderKind::Files,
+        query: String::new(),
+        cursor: 0,
+        selected: 0,
+        hits: Vec::new(),
+    });
+    let empty = buffer_text(&mut app, 80, 24);
+    assert!(empty.contains("No matches"), "{empty}");
+
+    app.modal = None;
+    app.open_palette();
+    for _ in 0..40 {
+        send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    let palette = buffer_text(&mut app, 80, 24);
+    assert!(palette.contains("Git push"), "{palette}");
+    assert!(palette.contains("29 of 29"), "{palette}");
+    assert!(!palette.contains("Save note"), "{palette}");
+}
+
+#[test]
+fn narrowing_a_finder_keeps_the_remaining_hit_visible() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("notes");
+    let vault = init(&root).expect("init");
+    for i in 0..8 {
+        std::fs::write(
+            root.join(format!("notes/note-{i:02}.md")),
+            format!("# note-{i:02}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("notes/zebra.md"), "# zebra\n").unwrap();
+    dd_vault_core::reindex(&vault).expect("reindex");
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.set_open_vault(vault);
+    app.index_rx = None;
+    app.open_finder(FinderKind::Files);
+    for _ in 0..20 {
+        send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    type_str(&mut app, "zebra");
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("zebra"), "{text}");
+    assert!(text.contains("1 of 1"), "{text}");
+    assert!(!text.contains("note-00"), "{text}");
 }

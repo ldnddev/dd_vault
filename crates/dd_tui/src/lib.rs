@@ -5,6 +5,7 @@ mod app;
 mod busy;
 mod draw;
 mod events;
+mod first;
 mod git;
 mod help;
 mod highlight;

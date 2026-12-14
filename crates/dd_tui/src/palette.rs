@@ -256,19 +256,6 @@ impl App {
 
     pub fn open_daily(&mut self) {
         self.leader = Leader::None;
-        let Some(vault) = self.vault.clone() else {
-            self.push_toast(ToastLevel::Error, "No vault open");
-            return;
-        };
-        let cfg = dd_vault_core::VaultConfig::load_for(&vault, self.paths.as_ref());
-        let ymd = dd_vault_core::today_ymd();
-        match dd_vault_core::ensure_daily(&vault.root, &cfg.daily_note_path, &ymd) {
-            Ok(rel) => {
-                self.reload_tree();
-                self.refresh_git();
-                self.open_file(rel);
-            }
-            Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
-        }
+        self.offer_daily();
     }
 }

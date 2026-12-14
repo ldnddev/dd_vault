@@ -132,6 +132,23 @@ pub enum PromptKind {
     AiProvider,
     AiKey { then_enable: bool },
     AiModel,
+    /// Path for a vault that does not exist in the app yet.
+    VaultPath { create: bool },
+    /// Name for the untitled buffer.
+    SaveAs,
+    /// Name for a note that does not exist yet.
+    NewNote,
+}
+
+/// Why a confirm is about to create or save a note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteSource {
+    /// Write the untitled buffer.
+    Draft,
+    /// Create a heading and open it.
+    New,
+    /// Create today's daily note.
+    Daily,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +185,16 @@ pub enum ConfirmKind {
     SaveFailed {
         rel: PathBuf,
     },
+    /// Create or open a vault at `path`. Nothing is written until this is accepted.
+    MakeVault {
+        path: PathBuf,
+        create: bool,
+    },
+    /// Create or save `rel`. Nothing is written until this is accepted.
+    PlaceNote {
+        rel: PathBuf,
+        source: NoteSource,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +211,7 @@ pub struct DiskSeen {
     pub stamp: String,
 }
 
-fn leave_message(editor: &Editor) -> String {
+pub(crate) fn leave_message(editor: &Editor) -> String {
     let name = editor.rel.as_deref().unwrap_or("This note");
     format!("{name} has unsaved changes.")
 }
@@ -323,6 +350,8 @@ pub struct App {
     pub pending_disk_prompt: Option<PathBuf>,
     /// Notice opened from a conflict. Esc returns to that conflict.
     pub restore_modal: Option<Box<Modal>>,
+    /// Leave action waiting on a name for an untitled draft.
+    pub pending_leave: Option<LeaveNext>,
     /// Rows scrolled inside the active confirm dialog.
     pub modal_scroll: u16,
     pub(crate) modal_anchor: String,
@@ -504,6 +533,7 @@ impl App {
             disk_seen: None,
             pending_disk_prompt: None,
             restore_modal: None,
+            pending_leave: None,
             modal_scroll: 0,
             modal_anchor: String::new(),
             preview_room: true,
@@ -559,11 +589,7 @@ impl App {
                 }
             }
         }
-        if !self.registry.vaults.is_empty() {
-            self.open_picker();
-        } else {
-            self.push_toast(ToastLevel::Info, "No vault. Run: dd_vault init [path]");
-        }
+        self.open_picker();
     }
 
     pub fn set_open_vault(&mut self, vault: Vault) {
@@ -600,6 +626,7 @@ impl App {
         self.disk_seen = None;
         self.pending_disk_prompt = None;
         self.restore_modal = None;
+        self.pending_leave = None;
         self.preview_cache = None;
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.vault = Some(vault);
@@ -628,21 +655,17 @@ impl App {
     }
 
     pub fn open_picker(&mut self) {
-        if self.registry.vaults.is_empty() {
-            self.push_toast(
-                ToastLevel::Info,
-                "No registered vaults. Run: dd_vault init [path]",
-            );
-            return;
-        }
-        let selected = self
-            .registry
-            .last_path()
-            .and_then(|p| {
-                let s = p.to_string_lossy();
-                self.registry.vaults.iter().position(|e| e.path == s)
-            })
-            .unwrap_or(0);
+        let selected = if self.registry.vaults.is_empty() {
+            0
+        } else {
+            self.registry
+                .last_path()
+                .and_then(|p| {
+                    let s = p.to_string_lossy();
+                    self.registry.vaults.iter().position(|e| e.path == s)
+                })
+                .unwrap_or(0)
+        };
         self.modal = Some(Modal::VaultPicker { selected });
         self.leader = Leader::None;
     }
@@ -683,11 +706,7 @@ impl App {
             ToastLevel::Success,
             format!("Removed '{name}' from the list (files kept)"),
         );
-        if self.registry.vaults.is_empty() {
-            self.modal = None;
-        } else {
-            self.open_picker();
-        }
+        self.open_picker();
     }
 
     pub fn close_vault(&mut self) {
@@ -707,12 +726,17 @@ impl App {
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.disk_seen = None;
         self.restore_modal = None;
+        self.pending_leave = None;
     }
 
     pub fn activate_picker_selection(&mut self) {
         let Some(Modal::VaultPicker { selected }) = self.modal else {
             return;
         };
+        if self.registry.vaults.is_empty() {
+            self.begin_vault_path(selected == 0);
+            return;
+        }
         let Some(entry) = self.registry.vaults.get(selected).cloned() else {
             return;
         };
@@ -782,7 +806,17 @@ impl App {
     }
 
     pub fn editor_title(&self) -> String {
-        let name = self.editor.rel.as_deref().unwrap_or("(no note)");
+        let drafting = self.editor.rel.is_none()
+            && (self.editor.dirty
+                || !self.editor.text().is_empty()
+                || !matches!(self.editor.mode, dd_edit::Mode::Normal));
+        let name = if let Some(rel) = self.editor.rel.as_deref() {
+            rel.to_string()
+        } else if drafting {
+            "Untitled".to_string()
+        } else {
+            "(no note)".to_string()
+        };
         let dirty = if self.editor.dirty { " ±" } else { "" };
         match self.git.state.title_badge_owned() {
             Some(badge) => format!(" {name} — {}{dirty}  {badge} ", self.editor.mode.label()),
@@ -827,7 +861,7 @@ impl App {
             return false;
         };
         let Some(rel) = self.editor.rel.clone() else {
-            self.push_toast(ToastLevel::Error, "No file name");
+            self.begin_save_draft();
             return false;
         };
         let root = vault.root.clone();
@@ -966,6 +1000,11 @@ impl App {
         let Some(next) = self.take_leave() else {
             return;
         };
+        if self.editor.rel.is_none() {
+            self.pending_leave = Some(next);
+            self.begin_save_draft();
+            return;
+        }
         if !self.save_note() {
             return;
         }
@@ -1041,7 +1080,7 @@ impl App {
         }
     }
 
-    fn finish_leave(&mut self, next: LeaveNext) {
+    pub(crate) fn finish_leave(&mut self, next: LeaveNext) {
         match next {
             LeaveNext::Quit => {
                 self.modal = None;
@@ -1584,6 +1623,19 @@ impl App {
                 "/: filter   Esc: clear   Enter: keep   type to filter".to_string()
             };
         }
+        if matches!(self.modal, Some(Modal::VaultPicker { .. })) {
+            let (f1, quit) = if width < 80 {
+                ("F1:Settings", "^Q:Quit")
+            } else {
+                ("F1: Settings", "Ctrl+Q: Quit")
+            };
+            return fit_footer(
+                width,
+                &[f1],
+                &["c: Create vault", "o: Open vault", "Enter: Open"],
+                &[quit],
+            );
+        }
         if self.show_help || self.show_theme || self.modal.is_some() {
             return if width < 80 {
                 "F1:Settings  Esc:Close  ^Q:Quit".to_string()
@@ -1612,7 +1664,12 @@ impl App {
             return fit_footer(width, &left, middle, &[quit]);
         }
         if self.vault.is_none() {
-            return fit_footer(width, &left, &["<Space>vv: Open vault"], &[quit]);
+            return fit_footer(
+                width,
+                &left,
+                &["c: Create vault", "o: Open vault"],
+                &[quit],
+            );
         }
         if self.preview_read {
             let middle: &[&str] = if self.preview_visual.is_some() {
@@ -1622,24 +1679,43 @@ impl App {
             };
             return fit_footer(width, &left, middle, &[quit]);
         }
-        let middle: &[&str] = match self.pane {
-            Pane::Tree => &[
+        let middle: Vec<&str> = match self.pane {
+            Pane::Tree => vec![
                 "j/k: Move",
                 "Enter: Open",
                 "a: New",
                 "h/l: Folder",
                 "/: Filter",
             ],
-            Pane::Preview => &["j/k: Scroll", "g/G: Ends", "Ctrl+click: Open"],
+            Pane::Preview => {
+                let mut hints = vec!["j/k: Scroll", "g/G: Ends", "Ctrl+click: Open"];
+                if self.needs_tree_hint() {
+                    hints.insert(0, "Space e: Tree");
+                }
+                hints
+            }
             Pane::Editor => match self.editor.mode {
-                dd_edit::Mode::Insert => &["Esc: Normal", "Ctrl+S: Save", "[[: Link"],
-                dd_edit::Mode::Visual => &["y: Yank", "d: Delete", "Esc: Normal"],
-                dd_edit::Mode::Command => &["Enter: Run", "Esc: Cancel"],
-                dd_edit::Mode::Search => &["Enter: Find", "Esc: Cancel"],
-                dd_edit::Mode::Normal => &["i: Insert", ":w: Save", "gf: Follow"],
+                dd_edit::Mode::Insert => vec!["Esc: Normal", "Ctrl+S: Save", "[[: Link"],
+                dd_edit::Mode::Visual => vec!["y: Yank", "d: Delete", "Esc: Normal"],
+                dd_edit::Mode::Command => vec!["Enter: Run", "Esc: Cancel"],
+                dd_edit::Mode::Search => vec!["Enter: Find", "Esc: Cancel"],
+                dd_edit::Mode::Normal if self.editor_is_blank() => {
+                    let mut hints = vec!["n: New note", "t: Today's note", "i: Insert"];
+                    if self.needs_tree_hint() {
+                        hints.insert(0, "Space e: Tree");
+                    }
+                    hints
+                }
+                dd_edit::Mode::Normal => {
+                    let mut hints = vec!["i: Insert", ":w: Save", "gf: Follow"];
+                    if self.needs_tree_hint() {
+                        hints.insert(0, "Space e: Tree");
+                    }
+                    hints
+                }
             },
         };
-        fit_footer(width, &left, middle, &[quit])
+        fit_footer(width, &left, &middle, &[quit])
     }
 
     pub fn is_busy(&self) -> bool {

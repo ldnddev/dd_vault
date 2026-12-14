@@ -1,13 +1,14 @@
 ---
 source: crates/dd_tui/src/tests.rs
+assertion_line: 2010
 expression: text
 ---
 ┌ dd_vault ─────────────────────────────────────────────────────────────────────────── vault:notes ┐
 │Files on disk. Opinions in git.                                                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ (no note) — NORMAL ──────────────────────────────────────────────────────────────────────────────┐
-│open a note from the tree                                                                         │
-│                                                                                                  │
+│n: New note                                                                                       │
+│t: Today's note                                                                                   │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
@@ -25,4 +26,4 @@ expression: text
 │                                                                            ┌ AI off · grok-4.6 ─┐│
 │                                                                            │off  <Space>ai      ││
 └────────────────────────────────────────────────────────────────────────────└────────────────────┘┘
-F1: Settings  i: Insert  :w: Save  gf: Follow  Ctrl+Q: Quit
+F1: Settings  n: New note  t: Today's note  i: Insert  Ctrl+Q: Quit

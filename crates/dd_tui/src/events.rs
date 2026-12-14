@@ -12,7 +12,8 @@ use dd_edit::{
 };
 
 use crate::app::{
-    App, ConfirmKind, FinderKind, Leader, Modal, MouseDrag, Pane, SplitDrag, DOUBLE_CLICK_MS,
+    App, ConfirmKind, FinderKind, Leader, Modal, MouseDrag, Pane, PromptKind, SplitDrag,
+    DOUBLE_CLICK_MS,
 };
 use crate::theme::{apply_palette, extra_theme_fields, THEME_FILENAME};
 use crate::toasts::ToastLevel;
@@ -407,7 +408,9 @@ fn handle_picker_key(app: &mut App, k: KeyEvent) {
     match k.code {
         KeyCode::Esc => app.modal = None,
         KeyCode::Enter => app.activate_picker_selection(),
-        KeyCode::Char('d') => app.begin_forget_vault(),
+        KeyCode::Char('c') if k.modifiers.is_empty() => app.begin_vault_path(true),
+        KeyCode::Char('o') if k.modifiers.is_empty() => app.begin_vault_path(false),
+        KeyCode::Char('d') if k.modifiers.is_empty() => app.begin_forget_vault(),
         KeyCode::Down | KeyCode::Char('j') => move_picker(app, 1),
         KeyCode::Up | KeyCode::Char('k') => move_picker(app, -1),
         KeyCode::Home | KeyCode::Char('g') => {
@@ -416,8 +419,9 @@ fn handle_picker_key(app: &mut App, k: KeyEvent) {
             }
         }
         KeyCode::End | KeyCode::Char('G') => {
+            let last = app.picker_len().saturating_sub(1);
             if let Some(Modal::VaultPicker { selected }) = &mut app.modal {
-                *selected = app.registry.vaults.len().saturating_sub(1);
+                *selected = last;
             }
         }
         _ => {}
@@ -426,7 +430,20 @@ fn handle_picker_key(app: &mut App, k: KeyEvent) {
 
 fn handle_prompt_key(app: &mut App, k: KeyEvent) {
     match k.code {
-        KeyCode::Esc => app.modal = None,
+        KeyCode::Esc => {
+            let save_as = matches!(
+                app.modal,
+                Some(Modal::Prompt {
+                    kind: PromptKind::SaveAs,
+                    ..
+                })
+            );
+            if save_as {
+                app.cancel_pending_place();
+            } else {
+                app.modal = None;
+            }
+        }
         KeyCode::Enter => app.submit_prompt(),
         _ => {
             if let Some(Modal::Prompt { draft, cursor, .. }) = &mut app.modal {
@@ -523,6 +540,8 @@ fn confirm_tag(kind: &ConfirmKind) -> usize {
         ConfirmKind::DiskConflict { .. } => 8,
         ConfirmKind::AiReview => 9,
         ConfirmKind::SaveFailed { .. } => 10,
+        ConfirmKind::MakeVault { .. } => 11,
+        ConfirmKind::PlaceNote { .. } => 12,
     }
 }
 
@@ -589,6 +608,11 @@ fn handle_confirm_key(app: &mut App, k: KeyEvent) {
             KeyCode::Esc => {
                 app.modal = app.restore_modal.take().map(|modal| *modal);
             }
+            _ => {}
+        },
+        ConfirmKind::PlaceNote { .. } => match k.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_action(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.cancel_pending_place(),
             _ => {}
         },
         _ => match k.code {
@@ -704,10 +728,10 @@ impl App {
 }
 
 fn move_picker(app: &mut App, delta: i32) {
+    let n = app.picker_len();
     let Some(Modal::VaultPicker { selected }) = &mut app.modal else {
         return;
     };
-    let n = app.registry.vaults.len();
     if n == 0 {
         return;
     }
@@ -818,10 +842,37 @@ fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
         return Ok(());
     }
 
+    if app.vault.is_none() && k.modifiers.is_empty() {
+        match k.code {
+            KeyCode::Char('c') => {
+                app.begin_vault_path(true);
+                return Ok(());
+            }
+            KeyCode::Char('o') => {
+                app.begin_vault_path(false);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     match k.code {
         KeyCode::Tab => app.cycle_pane(),
         _ if app.pane == Pane::Tree => handle_tree_key(app, k),
         _ if app.pane == Pane::Editor => {
+            if app.editor_is_blank() && k.modifiers.is_empty() {
+                match k.code {
+                    KeyCode::Char('n') => {
+                        app.begin_new_note();
+                        return Ok(());
+                    }
+                    KeyCode::Char('t') => {
+                        app.offer_daily();
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             if let Some(ek) = map_edit_key(k) {
                 let action = app.editor.handle(ek);
                 app.apply_editor_action(action);

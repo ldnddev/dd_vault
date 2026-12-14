@@ -1,13 +1,14 @@
 ---
 source: crates/dd_tui/src/tests.rs
+assertion_line: 478
 expression: text
 ---
 ┌ dd_vault ────────────────────────────────────────────────────────────────────────────── no vault ┐
 │Files on disk. Opinions in git.                                                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ vault ────────────────┐┌ (no note) — NORMAL ────┌ Settings ──────────────────────────────────────┐
-│<Space>vv              ││open a note from the tre│> Themes     │Themes                            │
-│to open a vault        ││                        │  Editor     │Tab section   j/k move   t target │
+│c: Create vault        ││c: Create vault         │> Themes     │Themes                            │
+│o: Open vault          ││o: Open existing vault  │  Editor     │Tab section   j/k move   t target │
 │                       ││                        │  Window     │Hex: #0F1114   Enter edit         │
 │                       ││                        │  AI         │                                  │
 │                       ││                        │  Keymap     │┌ Surfaces ──────────────────────┐│

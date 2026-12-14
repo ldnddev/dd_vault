@@ -184,7 +184,14 @@ pub fn footer_line(cols: u16, kind: FooterKind<'_>) -> String {
             &["Enter: Send", "Esc: Close", "Tab: Cycle"],
             &[quit],
         ),
-        FooterKind::NoVault => fit_footer(cols, &left, &["<Space>vv: Open vault"], &[quit]),
+        FooterKind::NoVault => {
+            let middle: &[&str] = if cols < 80 {
+                &["c: Create", "o: Open"]
+            } else {
+                &["c: Create vault", "o: Open vault"]
+            };
+            fit_footer(cols, &left, middle, &[quit])
+        }
         FooterKind::Reading { visual: true } => fit_footer(
             cols,
             &left,
@@ -584,6 +591,12 @@ mod tests {
         assert!(leader.contains("F1:Settings"));
         assert!(leader.contains("Esc cancel"));
         assert!(!leader.contains("five"));
+        let empty = footer_line(120, FooterKind::NoVault);
+        assert!(empty.contains("c: Create vault"));
+        assert!(empty.contains("o: Open vault"));
+        let tight = footer_line(40, FooterKind::NoVault);
+        assert!(tight.contains("c: Create"));
+        assert!(tight.contains("o: Open"));
     }
 
     #[test]

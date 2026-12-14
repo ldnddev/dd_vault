@@ -54,6 +54,10 @@ pub enum PickerKey {
     Home,
     End,
     Open,
+    /// Start the create-vault path prompt. Works on an empty or full list.
+    Create,
+    /// Start the open-vault path prompt. Distinct from Enter, which opens the row.
+    OpenPath,
     Forget,
     Quit,
     Ignore,
@@ -164,6 +168,8 @@ pub fn picker_key(press: KeyPress<'_>) -> PickerKey {
         "home" | "g" => PickerKey::Home,
         "end" | "G" => PickerKey::End,
         "enter" | "return" => PickerKey::Open,
+        "c" => PickerKey::Create,
+        "o" => PickerKey::OpenPath,
         "d" => PickerKey::Forget,
         "escape" => PickerKey::Quit,
         _ => match press.key_char {
@@ -171,6 +177,8 @@ pub fn picker_key(press: KeyPress<'_>) -> PickerKey {
             Some("k") => PickerKey::Move(-1),
             Some("g") => PickerKey::Home,
             Some("G") => PickerKey::End,
+            Some("c") => PickerKey::Create,
+            Some("o") => PickerKey::OpenPath,
             Some("d") => PickerKey::Forget,
             _ => PickerKey::Ignore,
         },
@@ -292,6 +300,12 @@ mod tests {
         assert_eq!(tree_key(press("r", Some("r"), false)), TreeKey::Rename);
         assert_eq!(tree_key(press("d", Some("d"), false)), TreeKey::Delete);
         assert_eq!(picker_key(press("d", Some("d"), false)), PickerKey::Forget);
+        assert_eq!(picker_key(press("c", Some("c"), false)), PickerKey::Create);
+        assert_eq!(
+            picker_key(press("o", Some("o"), false)),
+            PickerKey::OpenPath
+        );
+        assert_eq!(picker_key(press("c", Some("c"), true)), PickerKey::Ignore);
         assert_eq!(filter_key(press("escape", None, false)), FilterKey::Cancel);
         assert_eq!(filter_key(press("enter", None, false)), FilterKey::Stop);
         assert_eq!(

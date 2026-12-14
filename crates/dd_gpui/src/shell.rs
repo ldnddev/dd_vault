@@ -13,10 +13,10 @@ use dd_render::encode_png_rgba;
 use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
     ReindexReport, Session, TreeState, Vault, VaultConfig, confined_path, count_entry_files,
-    create_dir, create_file, ensure_daily, external_open_target, is_external_url,
+    create_dir, create_file, daily_rel, ensure_daily, external_open_target, is_external_url,
     launch_default_app, link_at, load_secret_patterns, middle_ellipsis, name_column_budget,
-    parse_note, read_vault_bytes, read_vault_text, remap_moved_path, rename_entry, status,
-    today_ymd, trash_entry, tree_title_text, usable_credentials, validate_entry_name,
+    notes_file_rel, parse_note, read_vault_bytes, read_vault_text, remap_moved_path, rename_entry,
+    status, today_ymd, trash_entry, tree_title_text, usable_credentials, validate_entry_name,
     wikilink_new_rel, write_vault_file,
 };
 use gpui::prelude::*;
@@ -185,6 +185,21 @@ enum Confirm {
     AiSend {
         message: String,
     },
+    MakeVault {
+        path: PathBuf,
+        create: bool,
+    },
+    PlaceNote {
+        rel: PathBuf,
+        source: NoteSource,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteSource {
+    Draft,
+    New,
+    Daily,
 }
 
 #[derive(Clone)]
@@ -195,6 +210,9 @@ enum PromptKind {
     AiProvider,
     AiKey { then_enable: bool },
     AiModel,
+    VaultPath { create: bool },
+    SaveAs,
+    NewNote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +342,8 @@ pub struct Shell {
     ai: AiCard,
     held_ai: Option<HeldAi>,
     restore_confirm: Option<Confirm>,
+    /// Leave action waiting on a name for an untitled draft.
+    pending_leave: Option<LeaveNext>,
     toasts: Vec<chrome::Toast>,
     toast_seen: Option<String>,
     help: bool,
@@ -371,6 +391,8 @@ struct NotesView {
     port: ScrollHandle,
     content_h: f32,
     origin: usize,
+    /// Shown in place of an empty buffer: new note and today's note.
+    hint: Option<String>,
 }
 
 struct TreeView {
@@ -390,6 +412,8 @@ struct VaultPanes {
     notes: Option<NotesView>,
     preview: Option<PreviewView>,
     ai: Option<AiPaint>,
+    /// Tree painted over the editor when the column is hidden and the tree is focused.
+    drawer: bool,
 }
 
 enum Body {
@@ -674,6 +698,7 @@ impl Shell {
             ai,
             held_ai: None,
             restore_confirm: None,
+            pending_leave: None,
             toasts,
             toast_seen: None,
             help: false,
@@ -747,6 +772,8 @@ impl Shell {
         let explore = self.open.as_ref().is_some_and(|open| open.explore);
         let show_tree_pane =
             self.open.is_some() && show_tree(zen, focus_mode, explore, reading, self.body_cols);
+        let pane_tree = self.open.as_ref().is_some_and(|open| open.pane_tree);
+        let drawer = pane_tree && !show_tree_pane && !reading && !zen && !focus_mode;
         let preview_on = self.open.as_ref().is_some_and(|open| open.preview_visible);
         let ai_here = self.open.is_some() && show_ai(zen, reading);
         let ai_full = ai_here && self.ai.size == AiSize::Full;
@@ -766,7 +793,7 @@ impl Shell {
         let confirm = self.confirm_message();
         let overlay = self.overlay_view();
         let body = if self.open.is_some() {
-            if !show_tree_pane {
+            if !show_tree_pane && !drawer {
                 self.hit.tree = None;
                 self.hit.tree_pane = None;
             }
@@ -782,11 +809,20 @@ impl Shell {
                 self.preview_tops.clear();
                 self.preview_heights.clear();
             }
-            let tree = if show_tree_pane {
+            if drawer {
+                let half = body_px * 0.5;
+                let want = (char_w * 22.0).clamp(char_w * 16.0, char_w * 28.0);
+                self.tree_px = want.min(half).max(char_w * 8.0);
+            }
+            let tree = if show_tree_pane || drawer {
                 Some(self.tree_view(window))
             } else {
                 None
             };
+            if drawer {
+                // The editor stays full width. The drawer is an overlay.
+                self.tree_px = 0.0;
+            }
             let notes = if reading {
                 None
             } else {
@@ -802,6 +838,7 @@ impl Shell {
                 notes,
                 preview,
                 ai: ai_pane,
+                drawer,
             }))
         } else {
             self.hit.notes = None;
@@ -1030,9 +1067,24 @@ impl Shell {
                 caret_bar = Some(point(gutter_px + char_w * col as f32, px(LINE) * i as f32));
             }
         }
-        let name = open.editor.rel.as_deref().unwrap_or("(no note)");
+        let drafting = open.editor.rel.is_none()
+            && (open.editor.dirty
+                || !open.editor.text().is_empty()
+                || !matches!(open.editor.mode, Mode::Normal));
+        let name = if let Some(rel) = open.editor.rel.as_deref() {
+            rel.to_string()
+        } else if drafting {
+            "Untitled".to_string()
+        } else {
+            "(no note)".to_string()
+        };
+        let hint = if open.editor.rel.is_none() && !drafting {
+            Some("n: New note    t: Today's note".to_string())
+        } else {
+            None
+        };
         let title = notes_title(
-            name,
+            &name,
             open.editor.mode.label(),
             open.editor.dirty,
             open.git.state,
@@ -1058,6 +1110,7 @@ impl Shell {
             port,
             content_h: (total * LINE).max(1.0),
             origin,
+            hint,
         }
     }
 
@@ -1440,13 +1493,86 @@ impl Shell {
                 Some(Confirm::ForgetVault { .. }) => "y forget    n keep    Esc cancel".into(),
                 Some(Confirm::CreateNote { .. }) => "y create    n cancel    Esc cancel".into(),
                 Some(Confirm::AiSend { .. }) => "y send    n cancel    Esc cancel".into(),
-                _ => "y discard    n keep    Esc cancel".into(),
+                Some(Confirm::MakeVault { create: true, .. }) => {
+                    "y create    n cancel    Esc cancel".into()
+                }
+                Some(Confirm::MakeVault { create: false, .. }) => {
+                    "y open    n cancel    Esc cancel".into()
+                }
+                Some(Confirm::PlaceNote {
+                    source: NoteSource::Draft,
+                    ..
+                }) => "y save    n cancel    Esc cancel".into(),
+                Some(Confirm::PlaceNote { .. }) => "y create    n cancel    Esc cancel".into(),
+                Some(Confirm::Navigate(_)) => "y discard    n keep    Esc cancel".into(),
+                None => "y discard    n keep    Esc cancel".into(),
             };
         }
         if let Some(hint) = self.overlay_hint() {
             return hint.into();
         }
-        footer_line(self.body_cols, self.footer_kind())
+        if self.editor_is_blank() {
+            return self.blank_editor_footer();
+        }
+        let kind = self.footer_kind();
+        if self.needs_tree_hint()
+            && matches!(
+                kind,
+                FooterKind::Editor(EditMode::Normal) | FooterKind::Preview
+            )
+        {
+            return self.footer_with_tree(kind);
+        }
+        footer_line(self.body_cols, kind)
+    }
+
+    fn editor_is_blank(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            !open.pane_tree
+                && !open.focus_preview
+                && !open.preview_read
+                && open.editor.rel.is_none()
+                && !open.editor.dirty
+                && open.editor.text().is_empty()
+                && matches!(open.editor.mode, Mode::Normal)
+        })
+    }
+
+    fn needs_tree_hint(&self) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        if open.focus_mode || open.zen || open.preview_read || open.pane_tree {
+            return false;
+        }
+        !show_tree(
+            open.zen,
+            open.focus_mode,
+            open.explore,
+            open.preview_read,
+            self.body_cols,
+        )
+    }
+
+    fn blank_editor_footer(&self) -> String {
+        let (left, right) = chrome_ends(self.body_cols);
+        let mut middle = Vec::new();
+        if self.needs_tree_hint() {
+            middle.push("Space e: Tree");
+        }
+        middle.extend(["n: New note", "t: Today's note", "i: Insert"]);
+        pin_footer(self.body_cols, left, &middle, right)
+    }
+
+    fn footer_with_tree(&self, kind: FooterKind<'_>) -> String {
+        let (left, right) = chrome_ends(self.body_cols);
+        let rest: &[&str] = match kind {
+            FooterKind::Preview => &["j/k: Scroll", "g/G: Ends", "Ctrl+click: Open"],
+            _ => &["i: Insert", ":w: Save", "gf: Follow"],
+        };
+        let mut middle = vec!["Space e: Tree"];
+        middle.extend(rest);
+        pin_footer(self.body_cols, left, &middle, right)
     }
 
     fn footer_kind(&self) -> FooterKind<'_> {
@@ -1493,7 +1619,9 @@ impl Shell {
             Some(Overlay::Prompt { kind, .. }) => Some(prompt_hint(kind)),
             Some(Overlay::Finder { .. }) => Some("type to filter    Enter open    Esc cancel"),
             Some(Overlay::Palette { .. }) => Some("type to filter    Enter run    Esc cancel"),
-            Some(Overlay::Picker) => Some("j/k move    Enter open    d forget    Esc close"),
+            Some(Overlay::Picker) => {
+                Some("c: Create vault    o: Open vault    Enter: Open    d forget    Esc close")
+            }
             Some(Overlay::Notice { .. }) => Some("Esc close"),
             None => None,
         }
@@ -1555,6 +1683,21 @@ impl Shell {
                 rel.display()
             )),
             Some(Confirm::AiSend { message }) => Some(message.clone()),
+            Some(Confirm::MakeVault { path, create }) => {
+                let verb = if *create {
+                    "Create a vault at"
+                } else {
+                    "Open the vault at"
+                };
+                Some(format!("{verb} {}?", path.display()))
+            }
+            Some(Confirm::PlaceNote { rel, source }) => {
+                let verb = match source {
+                    NoteSource::Draft => "Save as",
+                    NoteSource::New | NoteSource::Daily => "Create",
+                };
+                Some(format!("{verb} {}?", rel.display()))
+            }
             None => None,
         }
     }
@@ -1704,7 +1847,25 @@ impl Shell {
         let on_tree = self.open.as_ref().is_some_and(|open| open.pane_tree);
         if on_tree {
             self.handle_tree(press)
-        } else if let GlobalKey::Edit(key) = global_key(press) {
+        } else if self.editor_is_blank() && !press.control {
+            match typed_char(press) {
+                Some('n') => {
+                    self.begin_new_note();
+                    Effect::None
+                }
+                Some('t') => {
+                    self.offer_daily();
+                    Effect::None
+                }
+                _ => self.edit_if_key(press, cx),
+            }
+        } else {
+            self.edit_if_key(press, cx)
+        }
+    }
+
+    fn edit_if_key(&mut self, press: KeyPress<'_>, cx: &mut Context<Self>) -> Effect {
+        if let GlobalKey::Edit(key) = global_key(press) {
             self.edit(key, cx)
         } else {
             Effect::None
@@ -1736,6 +1897,7 @@ impl Shell {
             match confirm {
                 Some(Confirm::ReloadDisk { rel }) => self.keep_disk(&rel),
                 Some(Confirm::AiSend { .. }) => self.ai.cancel_consent(),
+                Some(Confirm::PlaceNote { .. }) => self.cancel_pending_place(),
                 _ => {}
             }
             self.flush_disk_prompt();
@@ -1780,6 +1942,13 @@ impl Shell {
                 self.start_pending_ai();
                 Effect::None
             }
+            Some(Confirm::MakeVault { path, create }) => {
+                if !self.confirm_make_vault(path.clone(), create) {
+                    self.confirm = Some(Confirm::MakeVault { path, create });
+                }
+                Effect::None
+            }
+            Some(Confirm::PlaceNote { rel, source }) => self.place_note(rel, source),
             None => Effect::None,
         };
         self.flush_disk_prompt();
@@ -1801,7 +1970,16 @@ impl Shell {
         match confirm {
             Some(Confirm::Leave { next }) => match letter {
                 Some('s') => {
-                    if self.save() {
+                    let untitled = self
+                        .open
+                        .as_ref()
+                        .is_some_and(|open| open.editor.rel.is_none());
+                    if untitled {
+                        self.pending_leave = Some(next);
+                        self.confirm = None;
+                        self.begin_save_draft();
+                        Effect::None
+                    } else if self.save() {
                         self.finish_leave(next)
                     } else {
                         Effect::None
@@ -1970,6 +2148,7 @@ impl Shell {
         self.notice = None;
         self.overlay = None;
         self.leader = Leader::None;
+        self.pending_leave = None;
         let (open, watch_status) = attach_vault(vault);
         self.status = watch_status;
         self.preview_cache = None;
@@ -2072,7 +2251,6 @@ impl Shell {
     }
 
     fn handle_picker(&mut self, press: KeyPress<'_>) -> Effect {
-        let n = self.picker.len() as i32;
         match picker_key(press) {
             PickerKey::Quit => Effect::Quit,
             PickerKey::Ignore => Effect::None,
@@ -2081,18 +2259,23 @@ impl Shell {
                 Effect::None
             }
             PickerKey::End => {
-                self.picker_selected = self.picker.len().saturating_sub(1);
+                self.picker_selected = self.picker_len().saturating_sub(1);
                 Effect::None
             }
             PickerKey::Move(delta) => {
-                if n > 0 {
-                    let next = self.picker_selected as i32 + delta;
-                    self.picker_selected = next.clamp(0, n - 1) as usize;
-                }
+                self.nudge_picker(delta);
                 Effect::None
             }
             PickerKey::Open => {
-                self.open_picker_selection();
+                self.activate_picker();
+                Effect::None
+            }
+            PickerKey::Create => {
+                self.begin_vault_path(true);
+                Effect::None
+            }
+            PickerKey::OpenPath => {
+                self.begin_vault_path(false);
                 Effect::None
             }
             PickerKey::Forget => {
@@ -2211,6 +2394,15 @@ impl Shell {
             Action::Quit => self.request_quit(false),
             Action::QuitForce => self.request_quit(true),
             Action::SaveQuit => {
+                if self
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.editor.rel.is_none())
+                {
+                    self.pending_leave = Some(LeaveNext::Quit);
+                    self.begin_save_draft();
+                    return Effect::None;
+                }
                 self.save();
                 if self.open.as_ref().is_some_and(|open| !open.editor.dirty) {
                     self.request_quit(true)
@@ -2333,7 +2525,7 @@ impl Shell {
             return false;
         };
         let Some(rel) = rel else {
-            self.status = Some("No file name".into());
+            self.begin_save_draft();
             return false;
         };
         let rel_path = PathBuf::from(&rel);
@@ -2426,7 +2618,7 @@ impl Shell {
 
     fn open_picker_selection(&mut self) {
         let Some(entry) = self.picker.get(self.picker_selected).cloned() else {
-            self.notice = Some("No vaults yet. Run dd_vault-gui init <path>.".into());
+            self.begin_vault_path(self.picker_selected == 0);
             return;
         };
         if self
@@ -2458,6 +2650,7 @@ impl Shell {
                 self.notice = None;
                 self.overlay = None;
                 self.leader = Leader::None;
+                self.pending_leave = None;
                 let (open, watch_status) = attach_vault(vault);
                 self.status = watch_status;
                 self.preview_cache = None;
@@ -3331,19 +3524,18 @@ impl Shell {
 
     fn open_vault_picker(&mut self) {
         self.leader = Leader::None;
-        if self.registry.vaults.is_empty() {
-            self.status = Some("No registered vaults. Run: dd_vault-gui init [path]".into());
-            return;
-        }
         let last = self
             .registry
             .last_path()
             .map(|path| path.to_string_lossy().into_owned());
         self.picker = self.registry.vaults.clone();
-        self.picker_selected = last
-            .as_ref()
-            .and_then(|path| self.picker.iter().position(|entry| entry.path == *path))
-            .unwrap_or(0);
+        self.picker_selected = if self.picker.is_empty() {
+            0
+        } else {
+            last.as_ref()
+                .and_then(|path| self.picker.iter().position(|entry| entry.path == *path))
+                .unwrap_or(0)
+        };
         if self.open.is_some() {
             self.overlay = Some(Overlay::Picker);
         }
@@ -3382,13 +3574,15 @@ impl Shell {
             self.persist();
             self.open = None;
             self.leader = Leader::None;
+            self.pending_leave = None;
         }
         self.overlay = None;
         if self.status.is_none() {
             self.status = Some(format!("Removed '{name}' from the list (files kept)"));
         }
         if self.registry.vaults.is_empty() {
-            self.notice = Some("No vaults yet. Run dd_vault-gui init <path>.".into());
+            self.notice = None;
+            self.picker_selected = 0;
         } else if self.open.is_some() {
             self.overlay = Some(Overlay::Picker);
         }
@@ -3546,18 +3740,14 @@ impl Shell {
         match picker_key(press) {
             PickerKey::Quit => self.overlay = None,
             PickerKey::Forget => self.begin_forget(),
-            PickerKey::Open => self.open_picker_selection(),
+            PickerKey::Open => self.activate_picker(),
+            PickerKey::Create => self.begin_vault_path(true),
+            PickerKey::OpenPath => self.begin_vault_path(false),
             PickerKey::Home => self.picker_selected = 0,
             PickerKey::End => {
-                self.picker_selected = self.picker.len().saturating_sub(1);
+                self.picker_selected = self.picker_len().saturating_sub(1);
             }
-            PickerKey::Move(delta) => {
-                let n = self.picker.len() as i32;
-                if n > 0 {
-                    let next = self.picker_selected as i32 + delta;
-                    self.picker_selected = next.clamp(0, n - 1) as usize;
-                }
-            }
+            PickerKey::Move(delta) => self.nudge_picker(delta),
             PickerKey::Ignore => {}
         }
         Effect::None
@@ -3565,7 +3755,17 @@ impl Shell {
 
     fn handle_prompt_key(&mut self, press: KeyPress<'_>) {
         if press.key == "escape" {
+            let save_as = matches!(
+                self.overlay,
+                Some(Overlay::Prompt {
+                    kind: PromptKind::SaveAs,
+                    ..
+                })
+            );
             self.overlay = None;
+            if save_as {
+                self.cancel_pending_place();
+            }
             return;
         }
         if press.key == "enter" || press.key == "return" {
@@ -3588,6 +3788,9 @@ impl Shell {
             PromptKind::AiProvider => self.set_ai_provider(&draft),
             PromptKind::AiKey { then_enable } => self.submit_ai_key(draft, then_enable),
             PromptKind::AiModel => self.submit_ai_model(draft),
+            PromptKind::VaultPath { create } => self.submit_vault_path(&draft, create),
+            PromptKind::SaveAs => self.submit_note_name(&draft, NoteSource::Draft),
+            PromptKind::NewNote => self.submit_note_name(&draft, NoteSource::New),
         }
     }
 
@@ -3897,12 +4100,228 @@ impl Shell {
     }
 
     fn open_daily(&mut self) {
+        self.offer_daily();
+    }
+
+    fn picker_len(&self) -> usize {
+        let n = self.picker.len();
+        if n == 0 { 2 } else { n }
+    }
+
+    fn nudge_picker(&mut self, delta: i32) {
+        let n = self.picker_len() as i32;
+        if n > 0 {
+            let next = self.picker_selected as i32 + delta;
+            self.picker_selected = next.clamp(0, n - 1) as usize;
+        }
+    }
+
+    fn activate_picker(&mut self) {
+        if self.picker.is_empty() {
+            self.begin_vault_path(self.picker_selected == 0);
+        } else {
+            self.open_picker_selection();
+        }
+    }
+
+    fn begin_vault_path(&mut self, create: bool) {
+        self.leader = Leader::None;
+        self.overlay = Some(Overlay::Prompt {
+            kind: PromptKind::VaultPath { create },
+            draft: String::new(),
+            cursor: 0,
+        });
+    }
+
+    fn begin_new_note(&mut self) {
+        if self.open.is_none() {
+            self.status = Some("Open a vault first".into());
+            return;
+        }
+        self.leader = Leader::None;
+        self.overlay = Some(Overlay::Prompt {
+            kind: PromptKind::NewNote,
+            draft: String::new(),
+            cursor: 0,
+        });
+    }
+
+    fn begin_save_draft(&mut self) {
+        if self.open.is_none() {
+            self.status = Some("No vault open".into());
+            return;
+        }
+        self.leader = Leader::None;
+        self.overlay = Some(Overlay::Prompt {
+            kind: PromptKind::SaveAs,
+            draft: String::new(),
+            cursor: 0,
+        });
+    }
+
+    fn offer_daily(&mut self) {
         self.leader = Leader::None;
         let Some(vault) = self.open.as_ref().map(|open| open.vault.clone()) else {
             self.status = Some("No vault open".into());
             return;
         };
         let cfg = VaultConfig::load_for(&vault, Some(&self.paths));
+        let rel = daily_rel(&cfg.daily_note_path, &today_ymd());
+        let exists = confined_path(&vault.root, &rel)
+            .ok()
+            .is_some_and(|path| path.is_file());
+        if exists {
+            self.navigate(NavigateTo::file(rel));
+            return;
+        }
+        self.confirm = Some(Confirm::PlaceNote {
+            rel,
+            source: NoteSource::Daily,
+        });
+    }
+
+    fn submit_vault_path(&mut self, draft: &str, create: bool) {
+        if draft.trim().is_empty() {
+            self.status = Some("Path is empty".into());
+            return;
+        }
+        let path = expand_vault_path(draft);
+        self.overlay = None;
+        self.confirm = Some(Confirm::MakeVault { path, create });
+    }
+
+    fn submit_note_name(&mut self, draft: &str, source: NoteSource) {
+        match notes_file_rel(draft) {
+            Ok(rel) => {
+                self.overlay = None;
+                self.confirm = Some(Confirm::PlaceNote { rel, source });
+            }
+            Err(err) => self.status = Some(err.to_string()),
+        }
+    }
+
+    fn confirm_make_vault(&mut self, path: PathBuf, create: bool) -> bool {
+        let result = if create {
+            dd_vault_core::init(&path)
+        } else {
+            dd_vault_core::open(&path)
+        };
+        match result {
+            Ok(vault) => {
+                self.pending_leave = None;
+                self.install_vault(vault);
+                true
+            }
+            Err(err) => {
+                self.status = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    fn place_note(&mut self, rel: PathBuf, source: NoteSource) -> Effect {
+        let Some(vault) = self.open.as_ref().map(|open| open.vault.clone()) else {
+            self.status = Some("No vault open".into());
+            self.confirm = Some(Confirm::PlaceNote { rel, source });
+            return Effect::None;
+        };
+        if !matches!(source, NoteSource::Daily) {
+            let exists = confined_path(&vault.root, &rel)
+                .ok()
+                .is_some_and(|path| path.exists());
+            if exists {
+                self.status = Some(format!("{} already exists", rel.display()));
+                self.confirm = Some(Confirm::PlaceNote { rel, source });
+                return Effect::None;
+            }
+        }
+        match source {
+            NoteSource::Draft => self.write_draft_as(&vault.root, &rel),
+            NoteSource::New => {
+                self.write_new_note(&vault.root, &rel);
+                Effect::None
+            }
+            NoteSource::Daily => {
+                self.write_daily(&vault);
+                Effect::None
+            }
+        }
+    }
+
+    fn cancel_pending_place(&mut self) {
+        if let Some(next) = self.pending_leave.take() {
+            self.confirm = Some(Confirm::Leave { next });
+        }
+    }
+
+    fn write_draft_as(&mut self, root: &Path, rel: &Path) -> Effect {
+        let text = self
+            .open
+            .as_ref()
+            .map(|open| open.editor.text())
+            .unwrap_or_default();
+        match write_vault_file(root, rel, text.as_bytes()) {
+            Ok(path) => {
+                if let Some(open) = &mut self.open {
+                    open.editor.path = Some(path);
+                    open.editor.rel = Some(rel.to_string_lossy().into_owned());
+                    open.editor.mark_saved();
+                    open.disk_seen = Some((
+                        rel.to_path_buf(),
+                        dd_vault_core::content_stamp(text.as_bytes()),
+                    ));
+                    reload_tree(open);
+                }
+                self.overlay = None;
+                self.status = Some(format!("Saved {}", rel.display()));
+                self.persist();
+                self.refresh_git();
+                self.queue_reindex();
+                if let Some(next) = self.pending_leave.take() {
+                    self.finish_leave(next)
+                } else {
+                    Effect::None
+                }
+            }
+            Err(err) => {
+                self.status = Some(err.to_string());
+                self.confirm = Some(Confirm::PlaceNote {
+                    rel: rel.to_path_buf(),
+                    source: NoteSource::Draft,
+                });
+                Effect::None
+            }
+        }
+    }
+
+    fn write_new_note(&mut self, root: &Path, rel: &Path) {
+        let stem = rel
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let body = format!("# {stem}\n\n");
+        match write_vault_file(root, rel, body.as_bytes()) {
+            Ok(_) => {
+                if let Some(open) = &mut self.open {
+                    reload_tree(open);
+                }
+                self.queue_reindex();
+                self.refresh_git();
+                self.status = Some(format!("Created {}", rel.display()));
+                self.load_note(rel.to_path_buf());
+            }
+            Err(err) => {
+                self.status = Some(err.to_string());
+                self.confirm = Some(Confirm::PlaceNote {
+                    rel: rel.to_path_buf(),
+                    source: NoteSource::New,
+                });
+            }
+        }
+    }
+
+    fn write_daily(&mut self, vault: &Vault) {
+        let cfg = VaultConfig::load_for(vault, Some(&self.paths));
         match ensure_daily(&vault.root, &cfg.daily_note_path, &today_ymd()) {
             Ok(rel) => {
                 if let Some(open) = &mut self.open {
@@ -3912,7 +4331,14 @@ impl Shell {
                 self.refresh_git();
                 self.navigate(NavigateTo::file(rel));
             }
-            Err(err) => self.status = Some(err.to_string()),
+            Err(err) => {
+                self.status = Some(err.to_string());
+                let rel = daily_rel(&cfg.daily_note_path, &today_ymd());
+                self.confirm = Some(Confirm::PlaceNote {
+                    rel,
+                    source: NoteSource::Daily,
+                });
+            }
         }
     }
 
@@ -4431,6 +4857,10 @@ impl Shell {
                         format!("API key for {}", self.ai.settings.provider)
                     }
                     PromptKind::AiModel => "AI model".to_string(),
+                    PromptKind::VaultPath { create: true } => "Create a vault".to_string(),
+                    PromptKind::VaultPath { create: false } => "Open a vault".to_string(),
+                    PromptKind::SaveAs => "Save as notes/".to_string(),
+                    PromptKind::NewNote => "New note in notes/".to_string(),
                 };
                 let query_mask = matches!(kind, PromptKind::AiKey { .. });
                 Some(OverlayView {
@@ -4456,12 +4886,13 @@ impl Shell {
                     FinderKind::Wiki => "Wiki",
                 };
                 let labels = if hits.is_empty() {
-                    vec!["(no matches)".to_string()]
+                    vec!["No matches".to_string()]
                 } else {
                     hits.iter().map(hit_label).collect()
                 };
+                let count = list_count(*selected, hits.len());
                 Some(OverlayView {
-                    title: title.to_string(),
+                    title: format!("{title}  {count}"),
                     query: query.clone(),
                     query_cursor: Some(*cursor),
                     query_mask: false,
@@ -4476,15 +4907,16 @@ impl Shell {
                 items,
             }) => {
                 let labels = if items.is_empty() {
-                    vec!["(no matches)".to_string()]
+                    vec!["No matches".to_string()]
                 } else {
                     items
                         .iter()
                         .map(|item| format!("{}    {}", item.label, item.keys))
                         .collect()
                 };
+                let count = list_count(*selected, items.len());
                 Some(OverlayView {
-                    title: "Commands".to_string(),
+                    title: format!("Commands  {count}"),
                     query: query.clone(),
                     query_cursor: Some(*cursor),
                     query_mask: false,
@@ -4493,16 +4925,32 @@ impl Shell {
                 })
             }
             Some(Overlay::Picker) => {
-                let labels = if self.picker.is_empty() {
-                    vec!["No registered vaults.".to_string()]
-                } else {
-                    self.picker
-                        .iter()
-                        .map(|entry| format!("{}  {}", entry.name, entry.path))
-                        .collect()
-                };
+                if self.picker.is_empty() {
+                    let labels = ["Create vault", "Open existing vault"];
+                    return Some(OverlayView {
+                        title: "Create or open a vault".to_string(),
+                        query: String::new(),
+                        query_cursor: None,
+                        query_mask: false,
+                        lines: labels
+                            .iter()
+                            .enumerate()
+                            .map(|(index, text)| OverlayLine {
+                                text: (*text).to_string(),
+                                selected: index == self.picker_selected,
+                            })
+                            .collect(),
+                        warn: false,
+                    });
+                }
+                let labels: Vec<String> = self
+                    .picker
+                    .iter()
+                    .map(|entry| format!("{}  {}", entry.name, entry.path))
+                    .collect();
+                let count = list_count(self.picker_selected, labels.len());
                 Some(OverlayView {
-                    title: "Vaults".to_string(),
+                    title: format!("Vaults  {count}"),
                     query: String::new(),
                     query_cursor: None,
                     query_mask: false,
@@ -6867,41 +7315,76 @@ fn picker_body(
     notice: Option<String>,
 ) -> gpui::Div {
     let mut list = div().flex_1().flex().flex_col().overflow_hidden().p(px(8.));
-    if entries.is_empty() {
-        return list.child(div().text_color(rgb(theme.text_secondary)).child(
-            notice.unwrap_or_else(|| "No vaults yet. Run dd_vault-gui init <path>.".into()),
-        ));
-    }
     if let Some(notice) = notice {
         list = list.child(div().text_color(rgb(theme.warning)).child(notice));
     }
-    list.child("Open a vault")
-        .children(entries.iter().enumerate().map(|(i, entry)| {
-            let marked = i == selected;
-            div()
-                .h(px(LINE))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .when(marked, |row| {
-                    row.bg(rgb(theme.selected_background))
-                        .text_color(rgb(theme.text_active_focus))
-                })
-                .child(format!("{}  {}", entry.name, entry.path))
-        }))
+    if entries.is_empty() {
+        let actions = ["Create vault", "Open existing vault"];
+        return list.child("Create or open a vault").children(
+            actions
+                .iter()
+                .enumerate()
+                .map(|(index, label)| picker_row(theme, label, index == selected)),
+        );
+    }
+    let labels: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("{}  {}", entry.name, entry.path))
+        .collect();
+    let start = window_start(labels.len(), selected, 12);
+    let shown = labels.iter().enumerate().skip(start).take(12);
+    list.child(format!(
+        "Open a vault  {}",
+        list_count(selected, labels.len())
+    ))
+    .children(shown.map(|(index, label)| picker_row(theme, label, index == selected)))
+}
+
+fn picker_row(theme: &GuiTheme, label: &str, marked: bool) -> gpui::Div {
+    div()
+        .h(px(LINE))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .when(marked, |row| {
+            row.bg(rgb(theme.selected_background))
+                .text_color(rgb(theme.text_active_focus))
+        })
+        .child(label.to_string())
 }
 
 fn vault_body(theme: &GuiTheme, panes: &VaultPanes, entity: Entity<Shell>) -> gpui::Div {
-    let mut row = div().flex_1().flex().flex_row().overflow_hidden();
-    if let Some(tree) = &panes.tree {
+    let mut row = div()
+        .flex_1()
+        .flex()
+        .flex_row()
+        .overflow_hidden()
+        .relative();
+    if let Some(tree) = &panes.tree
+        && !panes.drawer
+    {
         row = row.child(tree_pane(theme, tree, entity.clone()));
     }
-    row.child(editor_column(
+    row = row.child(editor_column(
         theme,
         &panes.notes,
         &panes.preview,
         &panes.ai,
-        entity,
-    ))
+        entity.clone(),
+    ));
+    if panes.drawer
+        && let Some(tree) = &panes.tree
+    {
+        row = row.child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .bottom(px(0.))
+                .w(px(tree.width.max(1.0)))
+                .child(tree_pane(theme, tree, entity)),
+        );
+    }
+    row
 }
 
 fn editor_column(
@@ -7179,6 +7662,17 @@ fn notes_pane(theme: &GuiTheme, notes: &NotesView, entity: Entity<Shell>) -> gpu
 }
 
 fn notes_rows(theme: &GuiTheme, notes: &NotesView, entity: Entity<Shell>) -> gpui::Div {
+    if let Some(hint) = &notes.hint {
+        return div()
+            .flex_1()
+            .min_h(px(0.))
+            .relative()
+            .overflow_hidden()
+            .p(px(8.))
+            .text_color(rgb(theme.text_secondary))
+            .child(hint.clone())
+            .child(notes_hit(entity));
+    }
     let mut document = scroll_document(notes.content_h);
     for (i, row) in notes.rows.iter().enumerate() {
         let top = (notes.origin + i) as f32 * LINE;
@@ -7210,16 +7704,18 @@ fn notes_rows(theme: &GuiTheme, notes: &NotesView, entity: Entity<Shell>) -> gpu
     if let Some(bar) = &notes.bar {
         area = area.child(scroll_bar(theme, bar, entity.clone()));
     }
-    area.child(
-        canvas(
-            move |bounds, _, cx| {
-                entity.update(cx, |shell, _| shell.hit.notes = Some(bounds));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full(),
+    area.child(notes_hit(entity))
+}
+
+fn notes_hit(entity: Entity<Shell>) -> impl gpui::IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            entity.update(cx, |shell, _| shell.hit.notes = Some(bounds));
+        },
+        |_, _, _, _| {},
     )
+    .absolute()
+    .size_full()
 }
 
 fn note_line(theme: &GuiTheme, row: &EditorRow) -> gpui::Div {
@@ -7996,6 +8492,59 @@ fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> 
     panel
 }
 
+fn list_count(selected: usize, len: usize) -> String {
+    if len == 0 {
+        "no matches".to_string()
+    } else {
+        format!("{} of {len}", selected.saturating_add(1).min(len))
+    }
+}
+
+fn window_start(len: usize, selected: usize, visible: usize) -> usize {
+    if len <= visible || visible == 0 {
+        0
+    } else {
+        selected
+            .saturating_sub(visible / 2)
+            .min(len.saturating_sub(visible))
+    }
+}
+
+fn chrome_ends(cols: u16) -> (&'static str, &'static str) {
+    if cols < 80 {
+        ("F1:Settings", "^Q:Quit")
+    } else {
+        ("F1: Settings", "Ctrl+Q: Quit")
+    }
+}
+
+fn pin_footer(width: u16, left: &str, middle: &[&str], right: &str) -> String {
+    let limit = usize::from(width);
+    let mut mid: Vec<&str> = middle.to_vec();
+    loop {
+        let mut parts = Vec::with_capacity(mid.len() + 2);
+        parts.push(left);
+        parts.extend(mid.iter().copied());
+        parts.push(right);
+        let line = parts.join("  ");
+        if line.chars().count() <= limit || mid.is_empty() {
+            return line;
+        }
+        mid.pop();
+    }
+}
+
+fn expand_vault_path(raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw.trim());
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
 fn windowed(lines: &[String], selected: usize) -> Vec<OverlayLine> {
     const VISIBLE: usize = 8;
     if lines.is_empty() {
@@ -8100,6 +8649,8 @@ fn prompt_hint(kind: &PromptKind) -> &'static str {
         PromptKind::New { .. } | PromptKind::Rename { .. } => {
             "type a name    Enter accept    Esc cancel"
         }
+        PromptKind::VaultPath { .. } => "path    Enter accept    Esc cancel",
+        PromptKind::SaveAs | PromptKind::NewNote => "name    Enter accept    Esc cancel",
     }
 }
 
@@ -8127,13 +8678,6 @@ fn attach_boot(boot: &Boot) -> (Option<OpenVault>, Option<String>, Option<String
             }
             Err(err) => return (None, Some(err.to_string()), None),
         }
-    }
-    if boot.registry.vaults.is_empty() {
-        return (
-            None,
-            Some("No vaults yet. Run dd_vault-gui init <path>.".into()),
-            None,
-        );
     }
     (None, None, None)
 }
@@ -8970,6 +9514,28 @@ mod chrome_tests {
         assert_eq!(dd_edit::line_click("abcd", past), 4);
         assert!(point_in(bounds, point(px(4.), px(4.))));
         assert!(!point_in(bounds, point(px(90.), px(4.))));
+    }
+
+    #[test]
+    fn lists_count_the_visible_selection() {
+        assert_eq!(super::list_count(0, 0), "no matches");
+        assert_eq!(super::list_count(19, 36), "20 of 36");
+        assert_eq!(super::window_start(36, 19, 8), 15);
+        assert_eq!(super::window_start(3, 1, 8), 0);
+        let line = super::pin_footer(
+            40,
+            "F1:Settings",
+            &[
+                "Space e: Tree",
+                "n: New note",
+                "t: Today's note",
+                "i: Insert",
+            ],
+            "^Q:Quit",
+        );
+        assert!(line.contains("Space e: Tree"));
+        assert!(line.contains("F1:Settings"));
+        assert!(line.contains("^Q:Quit"));
     }
 
     #[test]

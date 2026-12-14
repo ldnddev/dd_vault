@@ -301,47 +301,7 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     if app.tree_area.width > 0 {
-        let rows = app.tree.visible();
-        let count = rows.iter().filter(|row| row.name != "..").count();
-        let inner_w = app.tree_area.width.saturating_sub(2);
-        let inner_h = app.tree_area.height.saturating_sub(2);
-        let name_cols = name_column_budget(inner_w, inner_h, rows.len());
-        let tree_title = tree_title(app, count, &rows, name_cols, inner_w as usize);
-        let tree_block = Block::default()
-            .title(tree_title)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(tree_border))
-            .style(
-                Style::default()
-                    .fg(app.theme.text_primary)
-                    .bg(app.theme.body_background),
-            );
-        let inner = tree_block.inner(app.tree_area);
-        app.tree_inner = inner;
-        frame.render_widget(tree_block, app.tree_area);
-        let height = inner.height as usize;
-        app.tree.ensure_visible(height);
-        if app.vault.is_none() {
-            let hint_style = Style::default().fg(app.theme.text_secondary);
-            let lines: Vec<Line> = empty_vault_hint(inner.width)
-                .into_iter()
-                .map(|text| Line::from(Span::styled(text, hint_style)))
-                .collect();
-            frame.render_widget(Paragraph::new(lines), inner);
-        } else {
-            render_tree_rows(frame, app, inner, &rows, name_cols);
-            if rows.len() > height && height > 0 {
-                paint_scrollbar(
-                    frame,
-                    inner,
-                    app.tree.scroll,
-                    rows.len(),
-                    app.theme.scrollbar,
-                    app.theme.scrollbar_hover,
-                    app.theme.body_background,
-                );
-            }
-        }
+        paint_tree_pane(frame, app, tree_border);
     } else {
         app.tree_inner = Rect::default();
     }
@@ -360,6 +320,69 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
         render_ai_overlay(frame, app, area);
     } else if !app.ai_layout_visible() {
         app.ai.area = Rect::default();
+    }
+    if !show_tree
+        && app.pane == Pane::Tree
+        && !app.preview_read
+        && !app.zen
+        && !app.focus
+        && app.vault.is_some()
+        && area.width > 0
+        && area.height > 0
+    {
+        let width = (area.width / 2).clamp(16, 28).min(area.width);
+        app.tree_area = Rect {
+            x: area.x,
+            y: area.y,
+            width,
+            height: area.height,
+        };
+        frame.render_widget(Clear, app.tree_area);
+        paint_tree_pane(frame, app, tree_border);
+    }
+}
+
+fn paint_tree_pane(frame: &mut Frame, app: &mut App, tree_border: ratatui::style::Color) {
+    let rows = app.tree.visible();
+    let count = rows.iter().filter(|row| row.name != "..").count();
+    let inner_w = app.tree_area.width.saturating_sub(2);
+    let inner_h = app.tree_area.height.saturating_sub(2);
+    let name_cols = name_column_budget(inner_w, inner_h, rows.len());
+    let tree_title = tree_title(app, count, &rows, name_cols, inner_w as usize);
+    let tree_block = Block::default()
+        .title(tree_title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(tree_border))
+        .style(
+            Style::default()
+                .fg(app.theme.text_primary)
+                .bg(app.theme.body_background),
+        );
+    let inner = tree_block.inner(app.tree_area);
+    app.tree_inner = inner;
+    frame.render_widget(tree_block, app.tree_area);
+    let height = inner.height as usize;
+    app.tree.ensure_visible(height);
+    if app.vault.is_none() {
+        let hint_style = Style::default().fg(app.theme.text_secondary);
+        let lines: Vec<Line> = empty_vault_hint(inner.width)
+            .into_iter()
+            .map(|text| Line::from(Span::styled(text, hint_style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    } else {
+        render_tree_rows(frame, app, inner, &rows, name_cols);
+        if rows.len() > height && height > 0 {
+            paint_scrollbar(
+                frame,
+                inner,
+                app.tree.scroll,
+                rows.len(),
+                app.theme.scrollbar,
+                app.theme.scrollbar_hover,
+                app.theme.body_background,
+            );
+        }
     }
 }
 
@@ -780,10 +803,20 @@ fn render_vault_picker(frame: &mut Frame, app: &App) {
     let Some(Modal::VaultPicker { selected }) = &app.modal else {
         return;
     };
+    let selected = *selected;
+    let empty = app.registry.vaults.is_empty();
+    let title = if empty {
+        " Create or open a vault ".to_string()
+    } else {
+        format!(
+            " Open vault  {} ",
+            list_count(selected, app.registry.vaults.len())
+        )
+    };
     let area = centered_rect(70, 50, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default()
-        .title(" Open vault  (Enter open  d remove  Esc close) ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(app.theme.active_border)
         .title_style(
@@ -799,27 +832,44 @@ fn render_vault_picker(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines: Vec<Line> = app
-        .registry
-        .vaults
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| {
-            let marker = if i == *selected { ">" } else { " " };
-            let style = if i == *selected {
-                Style::default()
-                    .fg(app.theme.text_active_focus)
-                    .bg(app.theme.selected_background)
-            } else {
-                Style::default().fg(app.theme.modal_text)
-            };
-            Line::from(Span::styled(
-                format!("{marker} {}  {}", entry.name, entry.path),
-                style,
-            ))
-        })
-        .collect();
+    let lines: Vec<Line> = if empty {
+        ["Create vault", "Open existing vault"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| picker_line(app, i == selected, label.to_string()))
+            .collect()
+    } else {
+        let span = visible_span(
+            app.registry.vaults.len(),
+            selected,
+            inner.height as usize,
+        );
+        app.registry.vaults[span.clone()]
+            .iter()
+            .enumerate()
+            .map(|(offset, entry)| {
+                let i = span.start + offset;
+                picker_line(
+                    app,
+                    i == selected,
+                    format!("{}  {}", entry.name, entry.path),
+                )
+            })
+            .collect()
+    };
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn picker_line(app: &App, on: bool, label: String) -> Line<'static> {
+    let marker = if on { ">" } else { " " };
+    let style = if on {
+        Style::default()
+            .fg(app.theme.text_active_focus)
+            .bg(app.theme.selected_background)
+    } else {
+        Style::default().fg(app.theme.modal_text)
+    };
+    Line::from(Span::styled(format!("{marker} {label}"), style))
 }
 
 fn render_palette(frame: &mut Frame, app: &mut App) {
@@ -837,7 +887,10 @@ fn render_palette(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(70, 70, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default()
-        .title(" Command palette  (type, ↑↓, Enter, Esc) ")
+        .title(format!(
+            " Command palette  {} ",
+            list_count(selected, items.len())
+        ))
         .borders(Borders::ALL)
         .border_style(app.theme.active_border)
         .title_style(
@@ -868,24 +921,26 @@ fn render_palette(frame: &mut Frame, app: &mut App) {
         ),
         chunks[0],
     );
-    let lines: Vec<Line> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let marker = if i == selected { ">" } else { " " };
-            let style = if i == selected {
-                Style::default()
-                    .fg(app.theme.text_active_focus)
-                    .bg(app.theme.selected_background)
-            } else {
-                Style::default().fg(app.theme.modal_text)
-            };
-            Line::from(Span::styled(
-                format!("{marker} {:<28}  {}", item.label, item.keys),
-                style,
-            ))
-        })
-        .collect();
+    let lines: Vec<Line> = if items.is_empty() {
+        vec![Line::from(Span::styled(
+            "No matches",
+            Style::default().fg(app.theme.text_secondary),
+        ))]
+    } else {
+        let span = visible_span(items.len(), selected, chunks[1].height as usize);
+        items[span.clone()]
+            .iter()
+            .enumerate()
+            .map(|(offset, item)| {
+                let i = span.start + offset;
+                picker_line(
+                    app,
+                    i == selected,
+                    format!("{:<28}  {}", item.label, item.keys),
+                )
+            })
+            .collect()
+    };
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 }
 
@@ -903,11 +958,12 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
     }) else {
         return;
     };
+    let count = list_count(selected, hits.len());
     let title = match kind {
-        FinderKind::Files => " Files  (type to filter, ↑↓, Enter, Esc) ",
-        FinderKind::Content => " Search  (type to filter, ↑↓, Enter, Esc) ",
-        FinderKind::Tags => " Tags  (type to filter, ↑↓, Enter, Esc) ",
-        FinderKind::Wiki => " Wikilink  (type, #heading, Enter, Esc) ",
+        FinderKind::Files => format!(" Files  {count} "),
+        FinderKind::Content => format!(" Search  {count} "),
+        FinderKind::Tags => format!(" Tags  {count} "),
+        FinderKind::Wiki => format!(" Wikilink  {count} "),
     };
     let area = centered_rect(80, 70, frame.area());
     frame.render_widget(Clear, area);
@@ -943,28 +999,29 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
         ),
         chunks[0],
     );
-    let lines: Vec<Line> = hits
-        .iter()
-        .enumerate()
-        .map(|(i, hit)| {
-            let marker = if i == selected { ">" } else { " " };
-            let mut label = format!("{marker} {}", hit.title);
-            if hit.title != hit.path {
-                label.push_str(&format!("  {}", hit.path));
-            }
-            if let Some(sn) = &hit.snippet {
-                label.push_str(&format!("  {sn}"));
-            }
-            let style = if i == selected {
-                Style::default()
-                    .fg(app.theme.text_active_focus)
-                    .bg(app.theme.selected_background)
-            } else {
-                Style::default().fg(app.theme.modal_text)
-            };
-            Line::from(Span::styled(label, style))
-        })
-        .collect();
+    let lines: Vec<Line> = if hits.is_empty() {
+        vec![Line::from(Span::styled(
+            "No matches",
+            Style::default().fg(app.theme.text_secondary),
+        ))]
+    } else {
+        let span = visible_span(hits.len(), selected, chunks[1].height as usize);
+        hits[span.clone()]
+            .iter()
+            .enumerate()
+            .map(|(offset, hit)| {
+                let i = span.start + offset;
+                let mut label = hit.title.clone();
+                if hit.title != hit.path {
+                    label.push_str(&format!("  {}", hit.path));
+                }
+                if let Some(sn) = &hit.snippet {
+                    label.push_str(&format!("  {sn}"));
+                }
+                picker_line(app, i == selected, label)
+            })
+            .collect()
+    };
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 }
 
@@ -1266,13 +1323,23 @@ fn render_editor(frame: &mut Frame, app: &mut App, editor_border: ratatui::style
         app.editor.clamp_scroll_wrapped(text_h as usize, wrap_w);
     }
 
-    if app.editor.rel.is_none() {
+    let blank = app.editor.rel.is_none()
+        && !app.editor.dirty
+        && app.editor.text().is_empty()
+        && matches!(app.editor.mode, Mode::Normal);
+    if blank {
+        let hints: &[&str] = if app.vault.is_some() {
+            &["n: New note", "t: Today's note"]
+        } else {
+            &["c: Create vault", "o: Open existing vault"]
+        };
+        let hint_style = Style::default().fg(app.theme.text_secondary);
+        let lines: Vec<Line> = hints
+            .iter()
+            .map(|text| Line::from(Span::styled(*text, hint_style)))
+            .collect();
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "open a note from the tree",
-                Style::default().fg(app.theme.text_secondary),
-            )))
-            .style(
+            Paragraph::new(lines).style(
                 Style::default()
                     .fg(app.theme.text_primary)
                     .bg(app.theme.body_background),
@@ -1579,9 +1646,9 @@ fn with_cursor(
 
 fn empty_vault_hint(inner_width: u16) -> Vec<&'static str> {
     if inner_width >= 15 {
-        vec!["<Space>vv", "to open a vault"]
+        vec!["c: Create vault", "o: Open vault"]
     } else {
-        vec!["<Space>vv"]
+        vec!["c create", "o open"]
     }
 }
 
@@ -1697,6 +1764,10 @@ fn render_prompt(frame: &mut Frame, app: &mut App) {
             format!(" API key for {} ", app.ai.settings.provider)
         }
         PromptKind::AiModel => " AI model ".to_string(),
+        PromptKind::VaultPath { create: true } => " Create a vault ".to_string(),
+        PromptKind::VaultPath { create: false } => " Open a vault ".to_string(),
+        PromptKind::SaveAs => " Save as notes/ ".to_string(),
+        PromptKind::NewNote => " New note in notes/ ".to_string(),
     };
     let area = centered_rect(70, 30, frame.area());
     frame.render_widget(Clear, area);
@@ -1932,8 +2003,32 @@ fn confirm_kind_anchor(modal: &Option<Modal>) -> usize {
             crate::app::ConfirmKind::DiskConflict { .. } => 8,
             crate::app::ConfirmKind::AiReview => 9,
             crate::app::ConfirmKind::SaveFailed { .. } => 10,
+            crate::app::ConfirmKind::MakeVault { .. } => 11,
+            crate::app::ConfirmKind::PlaceNote { .. } => 12,
         },
         _ => 0,
+    }
+}
+
+fn visible_span(len: usize, selected: usize, rows: usize) -> std::ops::Range<usize> {
+    if len == 0 || rows == 0 {
+        return 0..0;
+    }
+    let selected = selected.min(len - 1);
+    let rows = rows.min(len);
+    let mut start = selected.saturating_sub(rows / 2);
+    if start + rows > len {
+        start = len - rows;
+    }
+    start..start + rows
+}
+
+fn list_count(selected: usize, len: usize) -> String {
+    if len == 0 {
+        "no matches".to_string()
+    } else {
+        let selected = selected.min(len - 1);
+        format!("{} of {len}", selected + 1)
     }
 }
 

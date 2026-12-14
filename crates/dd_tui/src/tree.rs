@@ -6,7 +6,7 @@ pub use dd_vault_core::{
 
 use std::path::{Path, PathBuf};
 
-use crate::app::{App, ConfirmKind, Modal, PromptKind};
+use crate::app::{App, ConfirmKind, Modal, NoteSource, PromptKind};
 use crate::toasts::ToastLevel;
 use dd_vault_core::{
     create_dir, create_file, rename_entry, validate_entry_name, NodeKind as CoreKind,
@@ -117,7 +117,15 @@ impl App {
                 self.submit_ai_model(draft);
                 return;
             }
-            PromptKind::New { .. } | PromptKind::Rename { .. } | PromptKind::GitCommit { .. } => {}
+            PromptKind::VaultPath { create } => {
+                self.submit_vault_path(&draft, create);
+                return;
+            }
+            PromptKind::New { .. }
+            | PromptKind::Rename { .. }
+            | PromptKind::GitCommit { .. }
+            | PromptKind::SaveAs
+            | PromptKind::NewNote => {}
         }
         let Some(vault) = self.vault.clone() else {
             self.modal = None;
@@ -186,9 +194,12 @@ impl App {
                     Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
                 }
             }
-            PromptKind::AiProvider | PromptKind::AiKey { .. } | PromptKind::AiModel => {
-                unreachable!("AI prompts return before vault match")
-            }
+            PromptKind::SaveAs => self.submit_note_name(&draft, NoteSource::Draft),
+            PromptKind::NewNote => self.submit_note_name(&draft, NoteSource::New),
+            PromptKind::VaultPath { .. }
+            | PromptKind::AiProvider
+            | PromptKind::AiKey { .. }
+            | PromptKind::AiModel => {}
         }
     }
 
@@ -221,6 +232,10 @@ impl App {
                 return;
             }
             self.forget_vault(&path, &name);
+            return;
+        }
+        if let ConfirmKind::MakeVault { path, create } = &kind {
+            self.confirm_make_vault(path.clone(), *create);
             return;
         }
         let Some(vault) = self.vault.clone() else {
@@ -284,11 +299,13 @@ impl App {
                     self.load_note(rel);
                 }
             }
+            ConfirmKind::PlaceNote { rel, source } => self.place_note(rel, source),
             ConfirmKind::ForgetVault { .. }
             | ConfirmKind::Leave { .. }
             | ConfirmKind::DiskConflict { .. }
             | ConfirmKind::AiReview
-            | ConfirmKind::SaveFailed { .. } => {}
+            | ConfirmKind::SaveFailed { .. }
+            | ConfirmKind::MakeVault { .. } => {}
             ConfirmKind::AiSend => {
                 self.modal = None;
                 self.start_pending_ai();

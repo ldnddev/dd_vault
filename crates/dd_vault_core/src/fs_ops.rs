@@ -56,6 +56,21 @@ pub fn validate_entry_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Relative path for a note the user names on first save. Always under `notes/`.
+pub fn notes_file_rel(draft: &str) -> Result<PathBuf, Error> {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return Err(Error::InvalidEntryName(trimmed.to_string()));
+    }
+    validate_entry_name(trimmed)?;
+    let file = if trimmed.contains('.') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.md")
+    };
+    Ok(PathBuf::from("notes").join(file))
+}
+
 /// Join `rel` onto `root`, rejecting absolute paths and `..`.
 ///
 /// This is a lexical check only. Callers that read or write must use
@@ -586,6 +601,21 @@ mod tests {
         );
         assert!(wikilink_new_rel(Some(cur), "../escape").is_err());
         assert!(wikilink_new_rel(Some(cur), "").is_err());
+    }
+
+    #[test]
+    fn notes_file_rel_lands_under_notes() {
+        assert_eq!(
+            notes_file_rel("Hello").unwrap(),
+            PathBuf::from("notes/Hello.md")
+        );
+        assert_eq!(
+            notes_file_rel(" Hello.md ").unwrap(),
+            PathBuf::from("notes/Hello.md")
+        );
+        assert!(notes_file_rel("").is_err());
+        assert!(notes_file_rel("a/b").is_err());
+        assert!(notes_file_rel("folder/").is_err());
     }
 
     #[test]
