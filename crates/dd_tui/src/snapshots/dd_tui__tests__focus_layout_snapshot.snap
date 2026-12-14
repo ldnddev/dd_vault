@@ -1,6 +1,6 @@
 ---
 source: crates/dd_tui/src/tests.rs
-assertion_line: 2010
+assertion_line: 2079
 expression: text
 ---
 ┌ dd_vault ─────────────────────────────────────────────────────────────────────────── vault:notes ┐
@@ -23,7 +23,7 @@ expression: text
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│                                                                            ┌ AI off · grok-4.6 ─┐│
-│                                                                            │off  <Space>ai      ││
-└────────────────────────────────────────────────────────────────────────────└────────────────────┘┘
-F1: Settings  n: New note  t: Today's note  i: Insert  Ctrl+Q: Quit
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+F1: Settings  n: New note  t: Today's note  i: Insert  AI off  Ctrl+Q: Quit

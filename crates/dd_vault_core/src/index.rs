@@ -78,6 +78,8 @@ pub struct FileHit {
     pub title: String,
     pub snippet: Option<String>,
     pub heading: Option<String>,
+    /// Char offset into the full file. `None` when the row is only a filename.
+    pub at: Option<usize>,
 }
 
 /// One vault note, several notes that share a short name, or no note.
@@ -402,11 +404,11 @@ impl Index {
 
     pub fn search_content(&self, query: &str) -> Result<Vec<FileHit>, Error> {
         let Some(match_q) = fts_query(query) else {
-            return self.search_files(query);
+            return self.filename_hits(query);
         };
         // FTS5 treats bound parameters as phrases, so prefix `*` must be in the SQL.
         let sql = format!(
-            "SELECT f.path, n.title, snippet(fts_notes, 2, '', '', '…', 10)
+            "SELECT f.path, n.title, snippet(fts_notes, 2, '«', '»', '…', 10)
              FROM fts_notes
              JOIN notes n ON n.file_id = fts_notes.note_id
              JOIN files f ON f.id = n.file_id
@@ -418,18 +420,63 @@ impl Index {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         if rows.is_empty() {
-            return self.search_files(query);
+            return self.filename_hits(query);
         }
+        let term = first_term(query);
         Ok(rows
             .into_iter()
             .take(50)
-            .map(|(path, title, snippet)| FileHit {
+            .map(|(path, title, snippet)| self.content_hit(path, title, snippet, term.as_deref()))
+            .collect())
+    }
+
+    fn filename_hits(&self, query: &str) -> Result<Vec<FileHit>, Error> {
+        let mut hits = self.search_files(query)?;
+        if first_term(query).is_some() {
+            for hit in &mut hits {
+                hit.snippet = Some("filename".to_string());
+                hit.at = None;
+            }
+        }
+        Ok(hits)
+    }
+
+    fn content_hit(
+        &self,
+        path: String,
+        title: String,
+        snippet: String,
+        term: Option<&str>,
+    ) -> FileHit {
+        if snippet.contains('«') {
+            FileHit {
+                path: path.clone(),
+                title,
+                snippet: Some(collapse_snippet(&snippet)),
+                heading: None,
+                at: term.and_then(|term| self.term_at(&path, term)),
+            }
+        } else {
+            FileHit {
                 path,
                 title,
-                snippet: Some(snippet),
+                snippet: Some("filename".to_string()),
                 heading: None,
-            })
-            .collect())
+                at: None,
+            }
+        }
+    }
+
+    /// Char index of `term` in the note on disk. The body index starts after frontmatter,
+    /// so the caret uses the full file.
+    fn term_at(&self, rel: &str, term: &str) -> Option<usize> {
+        let root = self.path.parent()?.parent()?;
+        let abs = confined_path(root, Path::new(rel)).ok()?;
+        let bytes = read_prefix_nofollow(&abs, FTS_MAX_BYTES).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lower = text.to_lowercase();
+        let byte = lower.find(&term.to_lowercase())?;
+        Some(lower[..byte].chars().count())
     }
 
     pub fn search_tags(&self, query: &str) -> Result<Vec<FileHit>, Error> {
@@ -474,6 +521,7 @@ impl Index {
                             title: format!("{}#{}", n.title, text),
                             snippet: None,
                             heading: Some(text),
+                            at: None,
                         });
                     }
                 }
@@ -566,6 +614,7 @@ fn hits_from_rows(rows: Vec<(String, String)>) -> ResolvedLink {
             title,
             snippet: None,
             heading: None,
+            at: None,
         })
         .collect();
     match hits.len() {
@@ -682,6 +731,65 @@ fn file_kind(rel: &Path) -> &'static str {
     }
 }
 
+fn first_term(q: &str) -> Option<String> {
+    q.split_whitespace()
+        .map(|term| {
+            term.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '/')
+                .collect::<String>()
+        })
+        .find(|term| !term.is_empty())
+        .map(|term| term.to_lowercase())
+}
+
+/// One space between words. Match markers stay so the row can bold them.
+pub fn collapse_snippet(raw: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                space = true;
+            }
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Split `«match»` markers into `(text, highlighted)` parts.
+pub fn marked_parts(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut marked = false;
+    for ch in text.chars() {
+        match ch {
+            '«' => {
+                if !buf.is_empty() {
+                    out.push((std::mem::take(&mut buf), marked));
+                }
+                marked = true;
+            }
+            '»' => {
+                if !buf.is_empty() {
+                    out.push((std::mem::take(&mut buf), true));
+                }
+                marked = false;
+            }
+            other => buf.push(other),
+        }
+    }
+    if !buf.is_empty() {
+        out.push((buf, marked));
+    }
+    out
+}
+
 fn fts_query(q: &str) -> Option<String> {
     let terms: Vec<String> = q
         .split_whitespace()
@@ -710,6 +818,7 @@ fn fuzzy_hits(rows: &[(String, String, String)], query: &str, limit: usize) -> V
                 title: t.clone(),
                 snippet: None,
                 heading: None,
+                at: None,
             })
             .collect();
     }
@@ -735,6 +844,7 @@ fn fuzzy_hits(rows: &[(String, String, String)], query: &str, limit: usize) -> V
             title: t.to_string(),
             snippet: None,
             heading: None,
+            at: None,
         })
         .collect()
 }
@@ -765,6 +875,52 @@ mod tests {
         assert!(files.iter().any(|h| h.path.contains("hello.md")));
         let tags = idx.search_tags("inbox").expect("tags");
         assert!(tags.iter().any(|h| h.path.contains("hello.md")));
+    }
+
+    #[test]
+    fn content_search_marks_the_match_and_labels_a_filename() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        let mut body = String::new();
+        for i in 0..80 {
+            body.push_str(&format!("line {i} filler words stay put\n"));
+        }
+        body.push_str("NeedleWord\n");
+        fs::write(root.join("notes/long.md"), format!("# Long\n\n{body}")).expect("long");
+        fs::write(root.join("notes/abc.md"), "nothing special\n").expect("abc");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let hits = idx.search_content("NeedleWord").expect("search");
+        let hit = hits
+            .iter()
+            .find(|hit| hit.path.contains("long.md"))
+            .expect("long hit");
+        let snippet = hit.snippet.as_deref().unwrap_or("");
+        assert!(snippet.contains("«NeedleWord»"), "{snippet}");
+        assert!(!snippet.contains('\n'), "{snippet}");
+        let raw = fs::read_to_string(root.join("notes/long.md")).expect("read");
+        let lower = raw.to_lowercase();
+        let byte = lower.find("needleword").expect("term");
+        let at = lower[..byte].chars().count();
+        assert_eq!(hit.at, Some(at));
+        assert!(at > 400, "{at}");
+        let files = idx.search_content("ac").expect("filename");
+        let abc = files
+            .iter()
+            .find(|hit| hit.path.contains("abc.md"))
+            .expect("abc hit");
+        assert_eq!(abc.snippet.as_deref(), Some("filename"));
+        assert_eq!(abc.at, None);
+        let parts = marked_parts("see «NeedleWord» here");
+        assert_eq!(
+            parts,
+            vec![
+                ("see ".to_string(), false),
+                ("NeedleWord".to_string(), true),
+                (" here".to_string(), false),
+            ]
+        );
     }
 
     #[test]

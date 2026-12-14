@@ -832,7 +832,13 @@ impl App {
             .max(1)
     }
 
+    #[cfg(test)]
     pub fn editor_title(&self) -> String {
+        self.editor_title_in(usize::MAX)
+    }
+
+    /// Keep the mode and the unsaved mark. Shorten only the note name.
+    pub fn editor_title_in(&self, width: usize) -> String {
         let drafting = self.editor.rel.is_none()
             && (self.editor.dirty
                 || !self.editor.text().is_empty()
@@ -845,10 +851,18 @@ impl App {
             "(no note)".to_string()
         };
         let dirty = if self.editor.dirty { " ±" } else { "" };
-        match self.git.state.title_badge_owned() {
-            Some(badge) => format!(" {name} — {}{dirty}  {badge} ", self.editor.mode.label()),
-            None => format!(" {name} — {}{dirty} ", self.editor.mode.label()),
-        }
+        let mode = self.editor.mode.label();
+        let suffix = match self.git.state.title_badge_owned() {
+            Some(badge) => format!(" — {mode}{dirty}  {badge} "),
+            None => format!(" — {mode}{dirty} "),
+        };
+        let name_cols = width.saturating_sub(suffix.chars().count() + 1);
+        let shown = if name_cols == 0 {
+            String::new()
+        } else {
+            dd_vault_core::middle_ellipsis(&name, name_cols)
+        };
+        format!(" {shown}{suffix}")
     }
 
     pub fn load_note(&mut self, rel: PathBuf) {
@@ -1457,7 +1471,7 @@ impl App {
             self.navigate(NavigateTo {
                 rel: PathBuf::from(hit.path),
                 heading: hit.heading,
-                cursor: None,
+                cursor: hit.at,
                 scroll: None,
                 scroll_off: None,
                 jump: JumpAction::Record,
@@ -1697,7 +1711,9 @@ impl App {
             return fit_footer(width, &left, middle, &[quit]);
         }
         if self.vault.is_none() {
-            return fit_footer(width, &left, &["c: Create vault", "o: Open vault"], &[quit]);
+            let mut middle = vec!["c: Create vault", "o: Open vault"];
+            push_ai_off(self, &mut middle);
+            return fit_footer(width, &left, &middle, &[quit]);
         }
         if self.preview_read {
             let middle: &[&str] = if self.preview_visual.is_some() {
@@ -1707,7 +1723,7 @@ impl App {
             };
             return fit_footer(width, &left, middle, &[quit]);
         }
-        let middle: Vec<&str> = match self.pane {
+        let mut middle: Vec<&str> = match self.pane {
             Pane::Tree => vec![
                 "j/k: Move",
                 "Enter: Open",
@@ -1743,6 +1759,7 @@ impl App {
                 }
             },
         };
+        push_ai_off(self, &mut middle);
         fit_footer(width, &left, &middle, &[quit])
     }
 
@@ -1758,6 +1775,15 @@ impl App {
             return Some("thinking");
         }
         None
+    }
+}
+
+fn push_ai_off(app: &App, middle: &mut Vec<&str>) {
+    if app.ai.size == crate::ai::AiSize::Collapsed
+        && !app.ai.settings.enabled
+        && app.ai_layout_visible()
+    {
+        middle.push("AI off");
     }
 }
 

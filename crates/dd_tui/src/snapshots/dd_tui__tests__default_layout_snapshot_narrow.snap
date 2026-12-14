@@ -17,7 +17,7 @@ expression: text
 │                  │┌ preview ─────────────────────────────────────────────────┐
 │                  ││open a note to preview                                    │
 │                  ││                                                          │
-│                  ││                                    ┌ AI off · grok-4.6 ─┐│
-│                  ││                                    │off  <Space>ai      ││
-└──────────────────┘└────────────────────────────────────└────────────────────┘┘
-F1: Settings  c: Create vault  o: Open vault  Ctrl+Q: Quit
+│                  ││                                                          │
+│                  ││                                                          │
+└──────────────────┘└──────────────────────────────────────────────────────────┘
+F1: Settings  c: Create vault  o: Open vault  AI off  Ctrl+Q: Quit

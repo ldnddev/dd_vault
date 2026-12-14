@@ -37,7 +37,7 @@ pub use guard::{
     ai_targets_current, brief_diff, classify_disk_save, content_stamp, copy_sibling, is_missing,
     preview_split_rows, text_stamp, DiskSave,
 };
-pub use index::{FileHit, Index, ResolvedLink};
+pub use index::{marked_parts, FileHit, Index, ResolvedLink};
 pub use jump::{Jump, JumpList};
 pub use open_ext::{external_open_target, launch_default_app};
 pub use parse::{

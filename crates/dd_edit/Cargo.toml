@@ -10,6 +10,7 @@ description = "ropey buffer and vim-flavored mode layer for dd_vault"
 [dependencies]
 ropey.workspace = true
 thiserror.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

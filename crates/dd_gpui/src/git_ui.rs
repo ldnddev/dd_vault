@@ -4,12 +4,31 @@ use std::path::{Path, PathBuf};
 
 use dd_vault_core::{GitCtx, GitOpResult, GitState};
 
+#[cfg(test)]
 pub fn notes_title(name: &str, mode: &str, dirty: bool, state: GitState) -> String {
+    notes_title_width(name, mode, dirty, state, usize::MAX)
+}
+
+/// Keep the mode and the unsaved mark. Shorten only the note name.
+pub fn notes_title_width(
+    name: &str,
+    mode: &str,
+    dirty: bool,
+    state: GitState,
+    width: usize,
+) -> String {
     let dirty = if dirty { " ±" } else { "" };
-    match state.title_badge_owned() {
-        Some(badge) => format!(" {name} — {mode}{dirty}  {badge} "),
-        None => format!(" {name} — {mode}{dirty} "),
-    }
+    let suffix = match state.title_badge_owned() {
+        Some(badge) => format!(" — {mode}{dirty}  {badge} "),
+        None => format!(" — {mode}{dirty} "),
+    };
+    let name_cols = width.saturating_sub(suffix.chars().count() + 1);
+    let shown = if name_cols == 0 {
+        String::new()
+    } else {
+        dd_vault_core::middle_ellipsis(name, name_cols)
+    };
+    format!(" {shown}{suffix}")
 }
 
 pub fn busy_word(op: &str) -> &'static str {
@@ -108,6 +127,19 @@ mod tests {
             " a.md — INSERT  git:±3 "
         );
         assert!(notes_title("a.md", "NORMAL", false, GitState::Conflict).contains("git:conflict"));
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_mode_and_the_unsaved_mark() {
+        let name = "notes/folders/and/more/folders/plan.md";
+        let title = notes_title_width(name, "NORMAL", true, GitState::Clean, 36);
+        assert!(title.contains("NORMAL"), "{title}");
+        assert!(title.contains('±'), "{title}");
+        assert!(title.contains('…'), "{title}");
+        assert!(title.chars().count() <= 36, "{title}");
+        let tight = notes_title_width(name, "NORMAL", true, GitState::Clean, 8);
+        assert!(tight.contains("NORMAL"), "{tight}");
+        assert!(tight.contains('±'), "{tight}");
     }
 
     #[test]

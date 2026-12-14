@@ -266,7 +266,7 @@ fn fit_footer(width: u16, left: &[&str], middle: &[&str], right: &[&str]) -> Str
     }
 }
 
-const NOTES: &str = "Chrome follows LDNDDEV_TUI_VISUAL_STANDARD.md. Header is always 3 rows and footer 1, including zen. The tree lists one folder at a time (l enters, h returns) and reads files on disk; .dd_vault-*, .git, .gitignore, and db files are hidden. Long names keep their start and extension. External edits reload a clean buffer, or prompt Reload/Keep if dirty. Editor title shows git:clean / git:±N / git:conflict. :git commit scans for ghp_ / github_pat_ / AKIA / sk- / xai- / private keys and does not run repo hooks, fsmonitor, or repo aliases. Git refuses a vault config that rewrites remote URLs or sets a custom upload-pack or receive-pack program. Symlinks that point outside the vault are not opened. Overlapping pull conflicts write note.conflict-<ts>.md sidecars and keep the original. Pasting inserts clipboard text at the caret in one step. Ctrl+V does that, and writes a clipboard image to assets/<note>-<ts>.png when the clipboard holds pixels. Click/drag in the editor to place the caret or select; y on that selection copies it to the system clipboard. Drag the pane borders to resize. :daily and <Space>nd open notes/daily/YYYY-MM-DD.md. <Space><Space> is the command palette. Search matches frontmatter titles and aliases. gf / Enter follows [[wikilinks]] and local markdown links (creates a missing note after confirm). Ctrl+O / Ctrl+I walk the jump list. Reopening a vault restores the last note, caret, wrap, preview, splits, and zen/focus. AI is off until :ai on; each request asks consent. Default network provider is SpaceXAI (grok-4.6). :ai provider openrouter stores a key in ~/.config/ldnddev/ai.keys; :ai provider ollama talks to a local Ollama daemon. ```mermaid flowcharts, sequence diagrams, and pie charts draw as Unicode boxes in the preview. Narrow terminals hide the tree until <Space>e. The preview sets heading sizes, emphasis, and code in their own faces. F1 opens Settings beside the vault. The sheet lists themes, fonts, colors, editor, window, AI, the keymap, and this help, and it scrolls. A highlighted theme or font paints immediately. Editor, Window, and AI rows save the same files the commands already write. Scrollbars on the tree, notes, and preview follow the wheel and the keys. This is the desktop window (dd_vault-gui), not the terminal.";
+const NOTES: &str = "Create a vault with c, or open one with o. n starts a note. t opens today's note. Ctrl+S saves. ± in the title means unsaved. Undo back to the last save and the mark clears. Space s g searches the text. Enter opens the matching passage. Ctrl+O returns. gf follows a link. An exact path opens that note. A name shared by two notes asks which one. Space a i opens AI. It stays off until you enable it, and the off state does not cover the page. F1 opens Settings. y saves, R reverts, and t chooses where the theme is written. Click a list row to select it. Double-click opens it. Confirmation buttons do the same thing as the keys.";
 
 pub fn help_lines() -> Vec<String> {
     let mut lines = Vec::new();
@@ -511,8 +511,11 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(text.contains("Narrow terminals hide the tree"));
-        assert!(text.contains("desktop window (dd_vault-gui), not the terminal"));
+        assert!(text.contains("Create a vault with c, or open one with o"));
+        assert!(text.contains("off state does not cover the page"));
+        assert!(text.contains("Click a list row to select it"));
+        assert!(text.contains("Double-click opens it"));
+        assert!(text.contains("Confirmation buttons do the same thing as the keys"));
         assert!(text.contains("F1"));
         assert!(text.contains("Open/close Settings"));
         assert!(!text.contains("F2"));

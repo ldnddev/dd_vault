@@ -1,4 +1,6 @@
-use crate::{wrap_row_starts, Action, Editor, Key, Mode};
+use crate::{
+    char_at_display, display_col, display_width, wrap_row_starts, Action, Editor, Key, Mode,
+};
 
 fn ed(text: &str) -> Editor {
     let mut e = Editor::empty();
@@ -481,4 +483,85 @@ fn unwrapped_scroll_still_tracks_buffer_lines() {
     assert_eq!(e.scroll_off, 0);
     assert_eq!(e.visual_len(usize::MAX), 5);
     assert_eq!(e.visual_origin(usize::MAX), 3);
+}
+
+#[test]
+fn display_widths_cover_tabs_wide_text_emoji_and_marks() {
+    assert_eq!(display_width("\t"), 8);
+    assert_eq!(char_at_display("\tX", 3), 0);
+    assert_eq!(char_at_display("\tX", 8), 1);
+    assert_eq!(display_width("東京"), 4);
+    assert_eq!(char_at_display("東京", 1), 0);
+    assert_eq!(char_at_display("東京", 2), 1);
+    assert_eq!(display_width("😀"), 2);
+    assert_eq!(char_at_display("😀!", 1), 0);
+    assert_eq!(char_at_display("😀!", 2), 1);
+    let marked = "e\u{0301}z";
+    assert_eq!(display_width(marked), 2);
+    assert_eq!(char_at_display(marked, 0), 0);
+    assert_eq!(wrap_row_starts("東京東京", 4), vec![0, 2]);
+}
+
+#[test]
+fn pan_keeps_a_200_column_caret_on_screen() {
+    let mut e = Editor::empty();
+    e.handle(Key::Char('i'));
+    for _ in 0..200 {
+        e.handle(Key::Char('a'));
+    }
+    e.handle(Key::Esc);
+    e.ensure_scroll_x(20);
+    let (line, col) = e.cursor_line_col();
+    let caret = display_col(&e.line(line), col);
+    assert!(e.scroll_x > 150, "scroll_x {}", e.scroll_x);
+    assert!(caret >= e.scroll_x);
+    assert!(caret < e.scroll_x + 20);
+    e.handle(Key::Char('v'));
+    e.handle(Key::Char('h'));
+    assert_eq!(e.mode, Mode::Visual);
+    e.ensure_scroll_x(20);
+    let (line, col) = e.cursor_line_col();
+    let caret = display_col(&e.line(line), col);
+    assert!(caret >= e.scroll_x && caret < e.scroll_x + 20);
+}
+
+#[test]
+fn mouse_hits_use_display_columns() {
+    let tab = ed("\tnext");
+    assert_eq!(tab.hit_wrapped(0, 3, usize::MAX).1, 0);
+    assert_eq!(tab.hit_wrapped(0, 8, usize::MAX).1, 1);
+    let e = ed("東京😀\t");
+    assert_eq!(e.hit_wrapped(0, 1, usize::MAX).1, 0);
+    assert_eq!(e.hit_wrapped(0, 2, usize::MAX).1, 1);
+    assert_eq!(e.hit_wrapped(0, 5, usize::MAX).1, 2);
+    // The tab starts at column 6, so the next stop makes it two cells wide.
+    let tab_at = display_width("東京😀");
+    assert_eq!(e.hit_wrapped(0, tab_at, usize::MAX).1, 3);
+    assert_eq!(e.hit_wrapped(0, tab_at + 1, usize::MAX).1, 3);
+    assert_eq!(e.hit_wrapped(0, tab_at + 2, usize::MAX).1, 4);
+}
+
+#[test]
+fn undo_back_to_the_save_clears_the_marker() {
+    let mut e = Editor::empty();
+    e.handle(Key::Char('i'));
+    for ch in "saved".chars() {
+        e.handle(Key::Char(ch));
+    }
+    e.handle(Key::Esc);
+    e.mark_saved();
+    assert!(!e.dirty);
+    e.handle(Key::Char('i'));
+    e.handle(Key::Char('X'));
+    e.handle(Key::Esc);
+    assert!(e.dirty);
+    e.handle(Key::Char('u'));
+    assert!(!e.dirty, "undo to the save should clear the marker");
+    assert_eq!(e.text(), "saved");
+    e.handle(Key::Char('u'));
+    assert!(e.dirty, "leaving the saved text marks the note");
+    assert_ne!(e.text(), "saved");
+    e.handle(Key::Ctrl('r'));
+    assert!(!e.dirty, "redo back to the save clears the marker");
+    assert_eq!(e.text(), "saved");
 }

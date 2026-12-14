@@ -82,8 +82,9 @@ impl App {
     }
 
     fn apply_navigate_view(&mut self, to: &NavigateTo) {
-        if let (Some(cursor), Some(scroll), Some(off)) = (to.cursor, to.scroll, to.scroll_off) {
-            self.editor.restore_view(cursor, scroll, off);
+        if let Some(cursor) = to.cursor {
+            self.editor
+                .restore_view(cursor, to.scroll.unwrap_or(0), to.scroll_off.unwrap_or(0));
         } else if let Some(heading) = &to.heading {
             jump_to_heading(&mut self.editor, heading);
         }

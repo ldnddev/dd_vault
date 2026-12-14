@@ -1325,6 +1325,7 @@ version = "0.1.18"
 dependencies = [
  "ropey",
  "thiserror 2.0.21",
+ "unicode-width",
 ]
 
 [[package]]

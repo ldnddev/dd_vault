@@ -5,6 +5,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use unicode_width::UnicodeWidthChar;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const O_NOFOLLOW: i32 = 0x20000;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -91,12 +93,108 @@ fn write_nofollow(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     write_result
 }
 
+/// Display columns of one tab stop. Matches the usual editor tab.
+pub const TAB_STOP: usize = 8;
+
+/// Display columns of `ch` when it begins at `column`. A tab advances to the next stop.
+pub fn char_display_width(ch: char, column: usize) -> usize {
+    if ch == '\t' {
+        TAB_STOP - (column % TAB_STOP)
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
+/// Display column before each char, plus the column after the last char.
+fn line_columns(line: &str) -> Vec<usize> {
+    let mut cols = Vec::with_capacity(line.chars().count() + 1);
+    let mut acc = 0usize;
+    cols.push(0);
+    for ch in line.chars() {
+        acc += char_display_width(ch, acc);
+        cols.push(acc);
+    }
+    cols
+}
+
+/// Display columns from the start of `line` up to `char_index`.
+pub fn display_col(line: &str, char_index: usize) -> usize {
+    let cols = line_columns(line);
+    let at = char_index.min(cols.len().saturating_sub(1));
+    cols[at]
+}
+
+/// Display columns occupied by `line`.
+pub fn display_width(line: &str) -> usize {
+    display_col(line, usize::MAX)
+}
+
+/// Char index of the glyph that covers display column `target`.
+/// A combining mark stays with the base character. Past the end is the char count.
+pub fn char_at_display(line: &str, target: usize) -> usize {
+    char_covering(line, 0, target)
+}
+
+fn char_covering(line: &str, start: usize, target: usize) -> usize {
+    let cols = line_columns(line);
+    let n = cols.len().saturating_sub(1);
+    let start = start.min(n);
+    for i in start..n {
+        if cols[i + 1] == cols[i] {
+            continue;
+        }
+        if target < cols[i + 1] {
+            return i;
+        }
+    }
+    n
+}
+
+/// Snap `target` left to the start of the glyph that contains it.
+pub fn glyph_floor(line: &str, target: usize) -> usize {
+    let at = char_at_display(line, target);
+    let cols = line_columns(line);
+    if at >= cols.len() {
+        return target;
+    }
+    cols[at].min(target)
+}
+
+/// Visible slice of `line` beginning at display column `origin`, at most `cols` wide.
+/// Returns the text and how many chars were skipped.
+pub fn display_window(line: &str, origin: usize, cols: usize) -> (String, usize) {
+    if cols == 0 {
+        return (String::new(), 0);
+    }
+    let columns = line_columns(line);
+    let n = columns.len().saturating_sub(1);
+    let mut start = n;
+    for i in 0..n {
+        if columns[i + 1] > origin || columns[i] >= origin {
+            start = i;
+            break;
+        }
+    }
+    let base = columns.get(start).copied().unwrap_or(0);
+    let mut end = start;
+    while end < n {
+        let next = columns[end + 1];
+        if next > base && next - base > cols {
+            break;
+        }
+        end += 1;
+    }
+    let text: String = line.chars().skip(start).take(end - start).collect();
+    (text, start)
+}
+
 /// Char index where each visual row of `line` starts.
 ///
 /// Breaks on whitespace the way the preview does (`Wrap { trim: false }`): a word
 /// moves to the next row instead of splitting, and a word longer than `width`
-/// still breaks. `usize::MAX` is one row. Spaces that separate the wrapped word
-/// stay at the end of the row they fit on, so cursor columns stay contiguous.
+/// still breaks. Width is display columns, so a tab, `東京`, or an emoji takes
+/// the cells it paints. `usize::MAX` is one row. Spaces that separate the wrapped
+/// word stay at the end of the row they fit on, so cursor columns stay contiguous.
 pub fn wrap_row_starts(line: &str, width: usize) -> Vec<usize> {
     if width == 0 || width == usize::MAX {
         return vec![0];
@@ -106,36 +204,38 @@ pub fn wrap_row_starts(line: &str, width: usize) -> Vec<usize> {
     if n == 0 {
         return vec![0];
     }
+    let cols = line_columns(line);
     let mut starts = vec![0];
     let mut i = 0;
     while i < n {
-        if n - i <= width {
+        if cols[n] - cols[i] <= width {
             break;
         }
-        let limit = i + width;
+        let limit = cols[i] + width;
         let mut break_at = None;
         let mut k = i;
-        while k < limit {
+        while k < n && cols[k] < limit {
             if chars[k].is_whitespace() {
                 let mut run_end = k;
                 while run_end < n && chars[run_end].is_whitespace() {
                     run_end += 1;
                 }
-                if run_end > limit {
+                if cols[run_end] > limit {
                     break;
                 }
                 let mut word_end = run_end;
                 while word_end < n && !chars[word_end].is_whitespace() {
                     word_end += 1;
                 }
-                let word_len = word_end - run_end;
-                if k > i && word_len > 0 && run_end - i + word_len > width {
+                let word_len = cols[word_end] - cols[run_end];
+                if k > i && word_len > 0 && cols[run_end] - cols[i] + word_len > width {
                     break_at = Some(run_end);
+                    break;
                 }
             }
             k += 1;
         }
-        let next = break_at.unwrap_or(limit);
+        let next = break_at.unwrap_or(k.max(i + 1));
         if next <= i || next >= n {
             break;
         }
@@ -145,7 +245,8 @@ pub fn wrap_row_starts(line: &str, width: usize) -> Vec<usize> {
     starts
 }
 
-/// Visual row and column of a caret. A caret just past a full row gets its own row.
+/// Visual row and character column of a caret within that row.
+/// A caret just past a full row gets its own row.
 pub fn visual_cursor(line: &str, col: usize, width: usize) -> (usize, usize) {
     if width == usize::MAX {
         return (0, col);
@@ -153,14 +254,14 @@ pub fn visual_cursor(line: &str, col: usize, width: usize) -> (usize, usize) {
     let len = line.chars().count();
     let col = col.min(len);
     let starts = wrap_row_starts(line, width);
-    let row = visual_row(&starts, len, col, width);
+    let row = visual_row(line, &starts, len, col, width);
     if row >= starts.len() {
         return (row, 0);
     }
     (row, col.saturating_sub(starts[row]))
 }
 
-fn visual_row(starts: &[usize], len: usize, col: usize, width: usize) -> usize {
+fn visual_row(line: &str, starts: &[usize], len: usize, col: usize, width: usize) -> usize {
     if starts.is_empty() || width == usize::MAX {
         return 0;
     }
@@ -171,7 +272,10 @@ fn visual_row(starts: &[usize], len: usize, col: usize, width: usize) -> usize {
         }
     }
     let start = starts[row];
-    if col == len && len > start && len - start == width && row + 1 == starts.len() {
+    let cols = line_columns(line);
+    let end = col.min(cols.len().saturating_sub(1));
+    let from = start.min(cols.len().saturating_sub(1));
+    if col == len && len > start && cols[end] - cols[from] == width && row + 1 == starts.len() {
         return row + 1;
     }
     row
@@ -272,8 +376,12 @@ pub struct Editor {
     pub scroll_off: usize,
     /// When true, the viewport follows the caret (keyboard / click). Mouse-wheel pan clears it.
     pub follow_caret: bool,
+    /// Display columns hidden to the left when wrap is off.
+    pub scroll_x: usize,
     undo: Vec<(Rope, usize)>,
     undo_at: usize,
+    /// Stack index whose text matches the last successful save. `usize::MAX` once that revision was discarded.
+    saved_at: usize,
     visual_anchor: Option<usize>,
     visual_line: bool,
     unnamed: Yank,
@@ -310,6 +418,8 @@ impl Editor {
             scroll: 0,
             scroll_off: 0,
             follow_caret: true,
+            scroll_x: 0,
+            saved_at: 0,
             visual_anchor: None,
             visual_line: false,
             unnamed: Yank::default(),
@@ -391,6 +501,27 @@ impl Editor {
         self.scroll_off = scroll_off;
         self.follow_caret = true;
         self.sync_col();
+    }
+
+    /// Keep the caret's glyph inside a non-wrapping window of `cols` display columns.
+    pub fn ensure_scroll_x(&mut self, cols: usize) {
+        if cols == 0 {
+            return;
+        }
+        let (line, col) = self.cursor_line_col();
+        let text = self.line(line);
+        let caret = display_col(&text, col);
+        let next = display_col(&text, col.saturating_add(1));
+        let glyph = next.saturating_sub(caret).max(1);
+        if caret < self.scroll_x {
+            self.scroll_x = caret;
+        } else if caret + glyph > self.scroll_x + cols {
+            self.scroll_x = (caret + glyph).saturating_sub(cols);
+        }
+        self.scroll_x = glyph_floor(&text, self.scroll_x);
+        if caret < self.scroll_x {
+            self.scroll_x = caret;
+        }
     }
 
     pub fn go_line(&mut self, n: usize) {
@@ -573,7 +704,13 @@ impl Editor {
         }
         let text = self.line(idx);
         let len = text.chars().count();
-        visual_row(&wrap_row_starts(&text, width), len, col.min(len), width)
+        visual_row(
+            &text,
+            &wrap_row_starts(&text, width),
+            len,
+            col.min(len),
+            width,
+        )
     }
 
     fn col_on_visual_row(
@@ -583,10 +720,10 @@ impl Editor {
         content_col: usize,
         width: usize,
     ) -> usize {
-        if width == usize::MAX {
-            return content_col;
-        }
         let text = self.line(idx);
+        if width == usize::MAX {
+            return char_at_display(&text, self.scroll_x + content_col);
+        }
         let len = text.chars().count();
         let starts = wrap_row_starts(&text, width);
         if wrap_row >= starts.len() {
@@ -594,11 +731,11 @@ impl Editor {
         }
         let start = starts[wrap_row];
         let end = starts.get(wrap_row + 1).copied().unwrap_or(len);
-        let row_len = end.saturating_sub(start);
-        if row_len == 0 {
+        if end <= start {
             return start;
         }
-        start + content_col.min(row_len.saturating_sub(1))
+        let origin = display_col(&text, start);
+        char_covering(&text, start, origin + content_col).min(end)
     }
 
     /// Visual rows this buffer line occupies, including the insert caret past a full row.
@@ -611,7 +748,7 @@ impl Editor {
         let starts = wrap_row_starts(&text, width);
         let base = starts.len().max(1);
         if idx == caret.0 {
-            base.max(visual_row(&starts, len, caret.1.min(len), width) + 1)
+            base.max(visual_row(&text, &starts, len, caret.1.min(len), width) + 1)
         } else {
             base
         }
@@ -672,6 +809,14 @@ impl Editor {
     }
 
     pub fn mark_saved(&mut self) {
+        let recorded = self
+            .undo
+            .get(self.undo_at)
+            .is_some_and(|(rope, _)| rope == &self.rope);
+        if !recorded {
+            self.snapshot();
+        }
+        self.saved_at = self.undo_at;
         self.dirty = false;
     }
 
@@ -689,6 +834,7 @@ impl Editor {
         self.rope = next.rope;
         self.undo = next.undo;
         self.undo_at = next.undo_at;
+        self.saved_at = 0;
         self.dirty = false;
         self.cursor = cursor.min(len);
         self.scroll = scroll;
@@ -730,6 +876,9 @@ impl Editor {
 
     fn snapshot(&mut self) {
         self.undo.truncate(self.undo_at + 1);
+        if self.saved_at > self.undo_at {
+            self.saved_at = usize::MAX;
+        }
         self.undo.push((self.rope.clone(), self.cursor));
         self.undo_at = self.undo.len() - 1;
     }
@@ -1532,7 +1681,7 @@ impl Editor {
         let (rope, cursor) = self.undo[self.undo_at].clone();
         self.rope = rope;
         self.cursor = cursor.min(self.rope.len_chars());
-        self.dirty = true;
+        self.dirty = self.differs_from_save();
         self.sync_col();
     }
 
@@ -1544,8 +1693,15 @@ impl Editor {
         let (rope, cursor) = self.undo[self.undo_at].clone();
         self.rope = rope;
         self.cursor = cursor.min(self.rope.len_chars());
-        self.dirty = true;
+        self.dirty = self.differs_from_save();
         self.sync_col();
+    }
+
+    fn differs_from_save(&self) -> bool {
+        match self.undo.get(self.saved_at) {
+            Some((rope, _)) => rope != &self.rope,
+            None => true,
+        }
     }
 
     fn find_next(&mut self, forward: bool) {

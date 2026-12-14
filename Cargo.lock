@@ -445,6 +445,7 @@ dependencies = [
  "ropey",
  "tempfile",
  "thiserror",
+ "unicode-width",
 ]
 
 [[package]]

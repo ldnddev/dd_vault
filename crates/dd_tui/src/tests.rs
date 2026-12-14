@@ -219,11 +219,11 @@ fn footer_follows_pane_mode_and_leader() {
     let mut app = chrome_app();
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  c: Create vault  o: Open vault  Ctrl+Q: Quit"
+        "F1: Settings  c: Create vault  o: Open vault  AI off  Ctrl+Q: Quit"
     );
     assert_eq!(
         app.footer_hint(70),
-        "F1:Settings  c: Create vault  o: Open vault  ^Q:Quit"
+        "F1:Settings  c: Create vault  o: Open vault  AI off  ^Q:Quit"
     );
 
     app.vault = Some(Vault {
@@ -233,7 +233,7 @@ fn footer_follows_pane_mode_and_leader() {
     });
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  j/k: Move  Enter: Open  a: New  h/l: Folder  /: Filter  Ctrl+Q: Quit"
+        "F1: Settings  j/k: Move  Enter: Open  a: New  h/l: Folder  /: Filter  AI off  Ctrl+Q: Quit"
     );
     assert_eq!(
         app.footer_hint(60),
@@ -243,33 +243,33 @@ fn footer_follows_pane_mode_and_leader() {
     app.pane = Pane::Editor;
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  n: New note  t: Today's note  i: Insert  Ctrl+Q: Quit"
+        "F1: Settings  n: New note  t: Today's note  i: Insert  AI off  Ctrl+Q: Quit"
     );
     app.editor.rel = Some("notes/a.md".into());
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  i: Insert  :w: Save  gf: Follow  Ctrl+Q: Quit"
+        "F1: Settings  i: Insert  :w: Save  gf: Follow  AI off  Ctrl+Q: Quit"
     );
     app.editor.mode = dd_edit::Mode::Insert;
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  Esc: Normal  Ctrl+S: Save  [[: Link  Ctrl+Q: Quit"
+        "F1: Settings  Esc: Normal  Ctrl+S: Save  [[: Link  AI off  Ctrl+Q: Quit"
     );
     app.editor.mode = dd_edit::Mode::Visual;
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  y: Yank  d: Delete  Esc: Normal  Ctrl+Q: Quit"
+        "F1: Settings  y: Yank  d: Delete  Esc: Normal  AI off  Ctrl+Q: Quit"
     );
     app.editor.mode = dd_edit::Mode::Command;
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  Enter: Run  Esc: Cancel  Ctrl+Q: Quit"
+        "F1: Settings  Enter: Run  Esc: Cancel  AI off  Ctrl+Q: Quit"
     );
     app.editor.mode = dd_edit::Mode::Normal;
     app.pane = Pane::Preview;
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  j/k: Scroll  g/G: Ends  Ctrl+click: Open  Ctrl+Q: Quit"
+        "F1: Settings  j/k: Scroll  g/G: Ends  Ctrl+click: Open  AI off  Ctrl+Q: Quit"
     );
 
     app.leader = Leader::Space;
@@ -973,6 +973,55 @@ fn insert_arrows_move_in_tui() {
 }
 
 #[test]
+fn content_search_opens_at_the_match_and_jump_returns() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("notes");
+    let vault = init(&root).expect("init");
+    let mut body = String::new();
+    for i in 0..40 {
+        body.push_str(&format!("line {i} filler words stay put\n"));
+    }
+    body.push_str("NeedleWord sits here\n");
+    std::fs::write(root.join("notes/long.md"), format!("# Long\n\n{body}")).expect("write");
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.set_open_vault(vault);
+    app.toasts.clear();
+    let start = std::time::Instant::now();
+    while app.index_rx.is_some() && start.elapsed().as_secs() < 3 {
+        app.poll_index();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app.load_note(std::path::PathBuf::from("notes/long.md"));
+    let start_cursor = app.editor.cursor();
+    app.open_finder(FinderKind::Content);
+    for c in "NeedleWord".chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        app.editor.cursor() > start_cursor + 40,
+        "caret {}",
+        app.editor.cursor()
+    );
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("NeedleWord"), "{text}");
+    send_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert_eq!(app.editor.cursor(), start_cursor);
+}
+
+#[test]
+fn settings_at_60_by_16_keeps_save_and_revert() {
+    let mut app = chrome_app();
+    send_key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    let text = buffer_text(&mut app, 60, 16);
+    assert!(text.contains("Save"), "{text}");
+    assert!(text.contains("Revert"), "{text}");
+    assert_eq!(crate::draw::settings_sheet_width(60), 60);
+    assert_eq!(crate::draw::settings_sheet_width(100), 50);
+}
+
+#[test]
 fn file_finder_opens_note() {
     let dir = tempfile::tempdir().expect("tmp");
     let root = dir.path().join("notes");
@@ -1071,6 +1120,21 @@ fn type_cmd(app: &mut App, cmd: &str) {
         send_key(app, KeyCode::Char(c), KeyModifiers::NONE);
     }
     send_key(app, KeyCode::Enter, KeyModifiers::NONE);
+}
+
+#[test]
+fn a_long_title_keeps_the_mode_and_the_unsaved_mark() {
+    let (_dir, mut app) = vault_app();
+    app.editor.rel = Some("notes/very/deep/folder/and/another/plan.md".into());
+    app.editor.dirty = true;
+    let title = app.editor_title_in(28);
+    assert!(title.contains("NORMAL"), "{title}");
+    assert!(title.contains('±'), "{title}");
+    assert!(title.contains('…'), "{title}");
+    assert_eq!(
+        app.editor_title(),
+        " notes/very/deep/folder/and/another/plan.md — NORMAL ± "
+    );
 }
 
 #[test]
@@ -2378,8 +2442,17 @@ fn notes_panel_wrap_can_be_disabled() {
     let text = buffer_text(&mut app, 100, 16);
     let pane = editor_pane(&text, app.editor_inner);
     assert!(
-        !pane.contains("ZZWRAP"),
-        "wrap = false should clip the notes pane:\n{pane}"
+        app.editor.scroll_x > 0,
+        "wrap = false should pan a long line: {}",
+        app.editor.scroll_x
+    );
+    let gutter = app.editor.gutter_cols() as usize;
+    let row = pane.lines().next().unwrap_or("");
+    let content: String = row.chars().skip(gutter).collect();
+    let trimmed = content.trim_end_matches([' ', '│', '█']);
+    assert!(
+        trimmed.ends_with("ZZWRAP"),
+        "wrap = false should keep the caret on screen:\n{pane}"
     );
     assert_eq!(app.editor.scroll_off, 0);
 }
@@ -3077,6 +3150,7 @@ fn finder_and_palette_scroll_with_the_selection() {
             title: format!("note-{i:02}"),
             snippet: None,
             heading: None,
+            at: None,
         })
         .collect();
     app.modal = Some(Modal::Finder {

@@ -68,6 +68,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn render_ai_overlay(frame: &mut Frame, app: &mut App, body: Rect) {
     use crate::ai::AiSize;
+    if app.ai.size == AiSize::Collapsed && !app.ai.settings.enabled {
+        app.ai.area = Rect::default();
+        return;
+    }
     let (w, h) = match app.ai.size {
         AiSize::Collapsed => (22u16, 3u16),
         AiSize::Chat => (40u16, 12u16),
@@ -520,7 +524,7 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
     if body.width == 0 || body.height == 0 {
         return;
     }
-    let width = (body.width / 2).max(1).min(body.width);
+    let width = settings_sheet_width(body.width);
     let area = Rect {
         x: body.x + body.width.saturating_sub(width),
         y: body.y,
@@ -625,6 +629,7 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
     let editor = app.theme_editor.clone();
     let picker = app.theme_picker.clone();
     let box_w = (content.width as usize).max(2);
+    let name_w = box_w.saturating_sub(12).clamp(8, 22);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut selected_line = None;
     let mut hex_at = None;
@@ -634,16 +639,17 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
         .fg(app.theme.modal_header)
         .add_modifier(Modifier::BOLD);
 
-    let hint = if let Some(editor) = &editor {
+    let (hint, actions) = if let Some(editor) = &editor {
         let target = editor.save_target.label();
-        if picker.is_some() {
-            format!("Tab section   j/k move   t target   y save {target}   R reset   Esc back")
-        } else {
-            format!("Tab section   j/k move   t target   y save {target}   R reset   Esc revert")
-        }
+        (
+            "j/k move    Tab section".to_string(),
+            format!("y Save    R Revert    t {target}"),
+        )
     } else {
-        "Tab section   j/k move   Enter apply   e colors   y save   t target   Esc revert"
-            .to_string()
+        (
+            "j/k move    Tab section    Enter apply".to_string(),
+            "y Save    R Revert    t target".to_string(),
+        )
     };
     lines.push(Line::from(Span::styled(
         hint,
@@ -698,7 +704,7 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
                         idle
                     };
                     lines.push(settings_row(
-                        &format!("{cursor} {:<22} {hex}", field.key),
+                        &format!("{cursor} {key:<name_w$} {hex}", key = field.key),
                         box_w,
                         rule,
                         style,
@@ -732,7 +738,7 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
                 idle
             };
             lines.push(settings_row(
-                &format!("{cursor} {label:<22} {detail}"),
+                &format!("{cursor} {label:<name_w$} {detail}"),
                 box_w,
                 rule,
                 style,
@@ -741,7 +747,57 @@ fn render_settings(frame: &mut Frame, app: &mut App, body: Rect) {
         lines.push(settings_bottom(box_w, rule));
     }
 
-    paint_settings_lines(frame, app, content, lines, selected_line, hex_at, hex_cols);
+    let pinned = wrap_lines(&actions, box_w.max(1));
+    let pin_h = (pinned.len() as u16).min(content.height);
+    let scroll_area = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.saturating_sub(pin_h),
+    };
+    paint_settings_lines(
+        frame,
+        app,
+        scroll_area,
+        lines,
+        selected_line,
+        hex_at,
+        hex_cols,
+    );
+    if pin_h > 0 {
+        let pin_area = Rect {
+            x: content.x,
+            y: content.y + scroll_area.height,
+            width: content.width,
+            height: pin_h,
+        };
+        let pin_lines: Vec<Line> = pinned
+            .into_iter()
+            .take(pin_h as usize)
+            .map(|text| {
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(app.theme.text_secondary),
+                ))
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(pin_lines).style(
+                Style::default()
+                    .fg(app.theme.text_secondary)
+                    .bg(app.theme.modal_background),
+            ),
+            pin_area,
+        );
+    }
+}
+
+pub(crate) fn settings_sheet_width(body: u16) -> u16 {
+    if body < 80 {
+        body
+    } else {
+        (body / 2).max(1).min(body)
+    }
 }
 
 fn render_settings_page(frame: &mut Frame, app: &mut App, content: Rect) {
@@ -854,6 +910,34 @@ fn render_vault_picker(frame: &mut Frame, app: &App) {
             .collect()
     };
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn finder_hit_line(app: &App, on: bool, hit: &dd_vault_core::FileHit) -> Line<'static> {
+    let marker = if on { ">" } else { " " };
+    let style = if on {
+        Style::default()
+            .fg(app.theme.text_active_focus)
+            .bg(app.theme.selected_background)
+    } else {
+        Style::default().fg(app.theme.modal_text)
+    };
+    let mut label = hit.title.clone();
+    if hit.title != hit.path {
+        label.push_str(&format!("  {}", hit.path));
+    }
+    let mut spans = vec![Span::styled(format!("{marker} {label}"), style)];
+    if let Some(snippet) = &hit.snippet {
+        let mark = style.fg(app.theme.info).add_modifier(Modifier::BOLD);
+        spans.push(Span::styled("  ".to_string(), style));
+        for (text, marked) in dd_vault_core::marked_parts(snippet) {
+            if marked {
+                spans.push(Span::styled(text, mark));
+            } else {
+                spans.push(Span::styled(text, style));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 fn picker_line(app: &App, on: bool, label: String) -> Line<'static> {
@@ -1007,14 +1091,7 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
             .enumerate()
             .map(|(offset, hit)| {
                 let i = span.start + offset;
-                let mut label = hit.title.clone();
-                if hit.title != hit.path {
-                    label.push_str(&format!("  {}", hit.path));
-                }
-                if let Some(sn) = &hit.snippet {
-                    label.push_str(&format!("  {sn}"));
-                }
-                picker_line(app, i == selected, label)
+                finder_hit_line(app, i == selected, hit)
             })
             .collect()
     };
@@ -1291,7 +1368,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, editor_border: ratatui::style
     use dd_edit::Mode;
 
     let block = Block::default()
-        .title(app.editor_title())
+        .title(app.editor_title_in(app.editor_area.width as usize))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(editor_border))
         .style(
@@ -1317,6 +1394,16 @@ fn render_editor(frame: &mut Frame, app: &mut App, editor_border: ratatui::style
         app.editor.ensure_scroll_wrapped(text_h as usize, wrap_w);
     } else {
         app.editor.clamp_scroll_wrapped(text_h as usize, wrap_w);
+    }
+    if wrap_w == usize::MAX {
+        let clip = (inner
+            .width
+            .saturating_sub(app.editor.gutter_cols())
+            .saturating_sub(1) as usize)
+            .max(1);
+        app.editor.ensure_scroll_x(clip);
+    } else {
+        app.editor.scroll_x = 0;
     }
 
     let blank = app.editor.rel.is_none()
@@ -1436,7 +1523,20 @@ fn editor_visual_lines(app: &App, text_h: usize) -> Vec<Line<'static>> {
             let start = line_char_start(&app.editor, buf_idx);
             content = apply_selection(content, start, a, b, &app.theme);
         }
-        let chunks = split_spans(&content, wrap_w);
+        let mut chunks = split_spans(&content, wrap_w);
+        let mut col_shift = 0usize;
+        if wrap_w == usize::MAX {
+            let clip = (app
+                .editor_inner
+                .width
+                .saturating_sub(app.editor.gutter_cols())
+                .saturating_sub(1) as usize)
+                .max(1);
+            let source = chunks.first().map(Vec::as_slice).unwrap_or(&[]);
+            let (windowed, skipped) = window_spans(source, app.editor.scroll_x, clip);
+            chunks = vec![windowed];
+            col_shift = skipped;
+        }
         let extra = buf_idx == cur_line && cur_row >= chunks.len();
         let total_rows = chunks.len() + usize::from(extra);
         let mut row_i = skip.min(total_rows);
@@ -1447,13 +1547,14 @@ fn editor_visual_lines(app: &App, text_h: usize) -> Vec<Line<'static>> {
             } else {
                 Vec::new()
             };
-            if buf_idx == cur_line && row_i == cur_row {
-                spans.extend(with_cursor(
-                    Line::from(chunk),
-                    local_col,
-                    &app.theme,
-                    insert,
-                ));
+            let chunk_chars = chunk.iter().map(|span| span.content.chars().count()).sum();
+            let local = local_col.saturating_sub(col_shift);
+            let show_caret = buf_idx == cur_line
+                && row_i == cur_row
+                && local_col >= col_shift
+                && local <= chunk_chars;
+            if show_caret {
+                spans.extend(with_cursor(Line::from(chunk), local, &app.theme, insert));
             } else {
                 spans.extend(chunk);
             }
@@ -1473,6 +1574,28 @@ fn gutter_span(show_num: bool, line_no: usize, gutter_w: usize, style: Style) ->
         " ".repeat(gutter_w + 1)
     };
     Span::styled(text, style)
+}
+
+/// Keep the display window of a highlighted row. `skipped` is chars left of the window.
+fn window_spans(spans: &[Span<'_>], scroll_x: usize, cols: usize) -> (Vec<Span<'static>>, usize) {
+    let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let (visible, skipped) = dd_edit::display_window(&text, scroll_x, cols);
+    let take = visible.chars().count();
+    let end = skipped + take;
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for span in spans {
+        let chars: Vec<char> = span.content.chars().collect();
+        let span_end = pos + chars.len();
+        let from = skipped.max(pos);
+        let to = end.min(span_end);
+        if from < to {
+            let chunk: String = chars[from - pos..to - pos].iter().collect();
+            out.push(Span::styled(chunk, span.style));
+        }
+        pos = span_end;
+    }
+    (out, skipped)
 }
 
 /// Break a highlighted line on the same word boundaries as the editor wrap.

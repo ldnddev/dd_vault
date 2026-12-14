@@ -1,6 +1,6 @@
 //! Visible notes rows. Wrapping uses `dd_edit`'s break points.
 
-use dd_edit::{Editor, Mode, visual_cursor, wrap_row_starts};
+use dd_edit::{Editor, Mode, display_window, visual_cursor, wrap_row_starts};
 use dd_vault_core::Session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,40 +158,39 @@ pub fn visible_editor_rows(
                 .skip(start)
                 .take(end.saturating_sub(start))
                 .collect();
+            let mut skipped = 0usize;
             if wrap_width == usize::MAX {
-                text = text.chars().take(clip_cols).collect();
+                let (windowed, skip_chars) = display_window(&text, editor.scroll_x, clip_cols);
+                text = windowed;
+                skipped = skip_chars;
             }
             let base = line_starts.get(line_idx).copied().unwrap_or(0);
+            let view_start = start + skipped;
+            let view_len = text.chars().count();
             let mut selection_ranges = Vec::new();
             if let Some((a, b)) = selection {
-                let row_a = base + start;
-                let row_b = base + end;
+                let row_a = base + view_start;
+                let row_b = base + view_start + view_len;
                 let from = a.max(row_a);
                 let to = b.min(row_b);
                 if from < to {
-                    let mut local_a = from - base - start;
-                    let mut local_b = to - base - start;
-                    if wrap_width == usize::MAX {
-                        local_a = local_a.min(clip_cols);
-                        local_b = local_b.min(clip_cols);
-                    }
-                    if local_a < local_b {
-                        selection_ranges.push(local_a..local_b);
-                    }
+                    selection_ranges.push((from - row_a)..(to - row_a));
                 }
             }
             let mut caret = None;
             if caret_here && vr == caret_row {
                 let shown = text.chars().count();
-                if wrap_width == usize::MAX && caret_vcol > clip_cols {
-                    caret = None;
-                } else if insert {
-                    caret = Some(Caret::Bar(caret_vcol.min(shown)));
-                } else if caret_vcol < shown {
-                    caret = Some(Caret::Block(caret_vcol));
-                } else if wrap_width != usize::MAX || caret_vcol <= clip_cols {
-                    text.push(' ');
-                    caret = Some(Caret::Block(shown));
+                let local = caret_vcol.saturating_sub(skipped);
+                let in_window = caret_vcol >= skipped && local <= shown;
+                if in_window {
+                    if insert {
+                        caret = Some(Caret::Bar(local.min(shown)));
+                    } else if local < shown {
+                        caret = Some(Caret::Block(local));
+                    } else {
+                        text.push(' ');
+                        caret = Some(Caret::Block(shown));
+                    }
                 }
             }
             let gutter = if vr == 0 {
@@ -280,12 +279,18 @@ mod tests {
     }
 
     #[test]
-    fn wrap_off_clips_and_hides_a_caret_past_the_edge() {
+    fn wrap_off_pans_so_the_caret_stays_visible() {
         let mut editor = Editor::empty();
         editor.insert_text("hello");
+        editor.ensure_scroll_x(4);
         let rows = visible_editor_rows(&editor, usize::MAX, 4, 3);
-        assert_eq!(rows[0].text, "hell");
-        assert_eq!(rows[0].caret, None);
+        assert!(rows[0].text.contains('o'), "{}", rows[0].text);
+        let n = rows[0].text.chars().count();
+        assert!(
+            matches!(rows[0].caret, Some(Caret::Block(index)) if index < n),
+            "{:?}",
+            rows[0].caret
+        );
     }
 
     #[test]

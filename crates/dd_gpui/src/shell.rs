@@ -5,8 +5,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use dd_edit::{
-    Action, Editor, GitOp, Mode, line_backspace, line_click, line_delete, line_end, line_home,
-    line_insert, line_insert_str, line_left, line_parts, line_right, sanitize_hex_paste,
+    Action, Editor, GitOp, Mode, display_col, line_backspace, line_click, line_delete, line_end,
+    line_home, line_insert, line_insert_str, line_left, line_parts, line_right, sanitize_hex_paste,
     sanitize_paste,
 };
 use dd_render::encode_png_rgba;
@@ -14,10 +14,10 @@ use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
     ReindexReport, ResolvedLink, Session, TreeState, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
-    is_external_url, launch_default_app, link_at, load_secret_patterns, middle_ellipsis,
-    name_column_budget, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
-    remap_moved_path, rename_entry, status, today_ymd, trash_entry, tree_title_text,
-    usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
+    is_external_url, launch_default_app, link_at, load_secret_patterns, marked_parts,
+    middle_ellipsis, name_column_budget, notes_file_rel, parse_note, read_vault_bytes,
+    read_vault_text, remap_moved_path, rename_entry, status, today_ymd, trash_entry,
+    tree_title_text, usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -51,7 +51,7 @@ use crate::editor_view::{
 };
 use crate::fonts::{GuiFonts, installed_families};
 use crate::git_ui::{
-    busy_word, commit_then_maybe_push, conflict_notice, notes_title, run_git, sidecar_labels,
+    busy_word, commit_then_maybe_push, conflict_notice, notes_title_width, run_git, sidecar_labels,
 };
 use crate::highlight::{highlight_line, with_background};
 use crate::keys::{
@@ -460,6 +460,7 @@ struct Frame {
     body: Body,
     footer: String,
     confirm: Option<String>,
+    confirm_buttons: Vec<ConfirmButton>,
     overlay: Option<OverlayView>,
     ai_float: Option<AiPaint>,
     help: Option<Vec<String>>,
@@ -555,6 +556,7 @@ struct AppearanceView {
     title: String,
     section: String,
     hint: String,
+    full_width: bool,
     nav: u8,
     font_query: Option<FieldText>,
     lines: Vec<AppearLine>,
@@ -568,6 +570,8 @@ struct AppearanceView {
 struct OverlayLine {
     text: String,
     selected: bool,
+    /// Full-list index. `None` is a notice or an empty-state line.
+    index: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -783,7 +787,12 @@ impl Shell {
         let show_preview_pane =
             self.open.is_some() && !ai_full && show_preview(zen, reading, preview_on);
         let ai_paint = if ai_here { Some(self.ai_paint()) } else { None };
-        let ai_float = if ai_full { None } else { ai_paint.clone() };
+        let collapsed_off = self.ai.size == AiSize::Collapsed && !self.ai.settings.enabled;
+        let ai_float = if ai_full || collapsed_off {
+            None
+        } else {
+            ai_paint.clone()
+        };
         let ai_pane = if ai_full { ai_paint } else { None };
         let split = self.open.as_ref().map(|open| open.tree_split).unwrap_or(0);
         let char_w = (self.char_w / px(1.)).max(1.0);
@@ -876,12 +885,18 @@ impl Shell {
                 color: toast_color(&self.theme, toast.level),
             })
             .collect();
+        let confirm_buttons = self
+            .confirm
+            .as_ref()
+            .map(confirm_buttons)
+            .unwrap_or_default();
         Frame {
             header_right,
             busy,
             body,
             footer,
             confirm,
+            confirm_buttons,
             overlay,
             ai_float,
             help,
@@ -1062,12 +1077,18 @@ impl Shell {
         } else {
             open.editor.clamp_scroll_wrapped(text_rows, wrap_width);
         }
+        if wrap {
+            open.editor.scroll_x = 0;
+        } else {
+            open.editor.ensure_scroll_x(text_cols);
+        }
         let focused = !open.pane_tree && !open.focus_preview;
         let rows = visible_editor_rows(&open.editor, wrap_width, text_cols, text_rows);
         let mut caret_bar = None;
         for (i, row) in rows.iter().enumerate() {
             if let Some(Caret::Bar(col)) = row.caret {
-                caret_bar = Some(point(gutter_px + char_w * col as f32, px(LINE) * i as f32));
+                let x = display_col(&row.text, col) as f32;
+                caret_bar = Some(point(gutter_px + char_w * x, px(LINE) * i as f32));
             }
         }
         let drafting = open.editor.rel.is_none()
@@ -1086,11 +1107,13 @@ impl Shell {
         } else {
             None
         };
-        let title = notes_title(
+        let title_cols = (notes_w / char_w).floor().max(1.0) as usize;
+        let title = notes_title_width(
             &name,
             open.editor.mode.label(),
             open.editor.dirty,
             open.git.state,
+            title_cols,
         );
         let total = open.editor.visual_len(wrap_width) as f32;
         let offset = open.editor.visual_origin(wrap_width) as f32;
@@ -1526,7 +1549,36 @@ impl Shell {
         {
             return self.footer_with_tree(kind);
         }
-        footer_line(self.body_cols, kind)
+        let line = footer_line(self.body_cols, kind);
+        if matches!(
+            kind,
+            FooterKind::Help | FooterKind::Filter | FooterKind::Leader(..) | FooterKind::Ai { .. }
+        ) {
+            line
+        } else {
+            self.finish_footer(line)
+        }
+    }
+
+    fn show_ai_off_hint(&self) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        self.ai.size == AiSize::Collapsed
+            && !self.ai.settings.enabled
+            && show_ai(open.zen, open.preview_read)
+    }
+
+    fn finish_footer(&self, line: String) -> String {
+        if !self.show_ai_off_hint() {
+            return line;
+        }
+        let with_hint = format!("{line}  AI off");
+        if with_hint.chars().count() <= usize::from(self.body_cols) {
+            with_hint
+        } else {
+            line
+        }
     }
 
     fn editor_is_blank(&self) -> bool {
@@ -1564,7 +1616,7 @@ impl Shell {
             middle.push("Space e: Tree");
         }
         middle.extend(["n: New note", "t: Today's note", "i: Insert"]);
-        pin_footer(self.body_cols, left, &middle, right)
+        self.finish_footer(pin_footer(self.body_cols, left, &middle, right))
     }
 
     fn footer_with_tree(&self, kind: FooterKind<'_>) -> String {
@@ -1575,7 +1627,7 @@ impl Shell {
         };
         let mut middle = vec!["Space e: Tree"];
         middle.extend(rest);
-        pin_footer(self.body_cols, left, &middle, right)
+        self.finish_footer(pin_footer(self.body_cols, left, &middle, right))
     }
 
     fn footer_kind(&self) -> FooterKind<'_> {
@@ -4067,6 +4119,30 @@ impl Shell {
         }
     }
 
+    fn choose_overlay_row(&mut self, index: usize, clicks: usize) -> Effect {
+        match &mut self.overlay {
+            Some(Overlay::Finder { selected, .. }) => *selected = index,
+            Some(Overlay::Palette { selected, .. }) => *selected = index,
+            Some(Overlay::Picker) => self.picker_selected = index,
+            _ => return Effect::None,
+        }
+        if clicks < 2 {
+            return Effect::None;
+        }
+        match &self.overlay {
+            Some(Overlay::Finder { .. }) => {
+                self.activate_finder();
+                Effect::None
+            }
+            Some(Overlay::Palette { .. }) => self.activate_palette(),
+            Some(Overlay::Picker) => {
+                self.activate_picker();
+                Effect::None
+            }
+            _ => Effect::None,
+        }
+    }
+
     fn activate_finder(&mut self) {
         let Some((kind, hit)) = self.overlay.as_ref().and_then(|overlay| match overlay {
             Overlay::Finder {
@@ -4102,7 +4178,7 @@ impl Shell {
         self.navigate(NavigateTo {
             rel: PathBuf::from(hit.path),
             heading: hit.heading,
-            cursor: None,
+            cursor: hit.at,
             scroll: None,
             scroll_off: None,
             jump: JumpAction::Record,
@@ -4428,8 +4504,9 @@ impl Shell {
         let Some(open) = &mut self.open else {
             return;
         };
-        if let (Some(cursor), Some(scroll), Some(off)) = (to.cursor, to.scroll, to.scroll_off) {
-            open.editor.restore_view(cursor, scroll, off);
+        if let Some(cursor) = to.cursor {
+            open.editor
+                .restore_view(cursor, to.scroll.unwrap_or(0), to.scroll_off.unwrap_or(0));
         } else if let Some(heading) = &to.heading {
             jump_to_heading(&mut open.editor, heading);
         }
@@ -4957,18 +5034,22 @@ impl Shell {
                     FinderKind::Tags => "Tags",
                     FinderKind::Wiki => "Wiki",
                 };
-                let labels = if hits.is_empty() {
-                    vec![self.finder_empty.to_string()]
-                } else {
-                    hits.iter().map(hit_label).collect()
-                };
                 let count = list_count(*selected, hits.len());
+                let lines = if hits.is_empty() {
+                    vec![OverlayLine {
+                        text: self.finder_empty.to_string(),
+                        selected: false,
+                        index: None,
+                    }]
+                } else {
+                    windowed(&hits.iter().map(hit_label).collect::<Vec<_>>(), *selected)
+                };
                 Some(OverlayView {
                     title: format!("{title}  {count}"),
                     query: query.clone(),
                     query_cursor: Some(*cursor),
                     query_mask: false,
-                    lines: windowed(&labels, *selected),
+                    lines,
                     warn: false,
                 })
             }
@@ -4978,21 +5059,26 @@ impl Shell {
                 selected,
                 items,
             }) => {
-                let labels = if items.is_empty() {
-                    vec!["No matches".to_string()]
+                let count = list_count(*selected, items.len());
+                let lines = if items.is_empty() {
+                    vec![OverlayLine {
+                        text: "No matches".to_string(),
+                        selected: false,
+                        index: None,
+                    }]
                 } else {
-                    items
+                    let labels: Vec<String> = items
                         .iter()
                         .map(|item| format!("{}    {}", item.label, item.keys))
-                        .collect()
+                        .collect();
+                    windowed(&labels, *selected)
                 };
-                let count = list_count(*selected, items.len());
                 Some(OverlayView {
                     title: format!("Commands  {count}"),
                     query: query.clone(),
                     query_cursor: Some(*cursor),
                     query_mask: false,
-                    lines: windowed(&labels, *selected),
+                    lines,
                     warn: false,
                 })
             }
@@ -5010,6 +5096,7 @@ impl Shell {
                             .map(|(index, text)| OverlayLine {
                                 text: (*text).to_string(),
                                 selected: index == self.picker_selected,
+                                index: Some(index),
                             })
                             .collect(),
                         warn: false,
@@ -5040,6 +5127,7 @@ impl Shell {
                     .map(|line| OverlayLine {
                         text: line.to_string(),
                         selected: false,
+                        index: None,
                     })
                     .collect(),
                 warn: true,
@@ -6747,6 +6835,7 @@ impl Shell {
             title: "Settings".into(),
             section,
             hint,
+            full_width: settings_sheet_is_full(self.body_cols),
             nav: self.settings_nav,
             font_query,
             lines: doc.blocks,
@@ -7222,7 +7311,9 @@ impl Render for Shell {
             .line_height(px(LINE))
             .child(header(&theme, &frame))
             .child(match &frame.body {
-                Body::Picker => picker_body(&theme, &picker, picker_selected, notice),
+                Body::Picker => {
+                    picker_body(&theme, &picker, picker_selected, notice, entity.clone())
+                }
                 Body::Vault(panes) => vault_body(&theme, panes, entity.clone()),
             })
             .when(frame.ai_float.is_some(), |this| {
@@ -7265,6 +7356,7 @@ impl Render for Shell {
                         title: String::new(),
                         section: String::new(),
                         hint: String::new(),
+                        full_width: false,
                         nav: 0,
                         font_query: None,
                         lines: Vec::new(),
@@ -7283,6 +7375,8 @@ impl Render for Shell {
                 this.child(confirm_bar(
                     &theme,
                     frame.confirm.as_deref().unwrap_or_default(),
+                    &frame.confirm_buttons,
+                    entity.clone(),
                 ))
             })
             .when(!frame.toasts.is_empty(), |this| {
@@ -7359,7 +7453,85 @@ fn footer(theme: &GuiTheme, text: &str) -> gpui::Div {
         .child(text.to_string())
 }
 
-fn confirm_bar(theme: &GuiTheme, message: &str) -> gpui::Stateful<gpui::Div> {
+#[derive(Clone, Copy)]
+struct ConfirmButton {
+    label: &'static str,
+    key: &'static str,
+}
+
+fn confirm_buttons(confirm: &Confirm) -> Vec<ConfirmButton> {
+    let pairs: &[(&str, &str)] = match confirm {
+        Confirm::Delete { .. } => &[("Trash", "t"), ("Cancel", "escape")],
+        Confirm::Leave { .. } => &[("Save", "s"), ("Discard", "d"), ("Cancel", "escape")],
+        Confirm::DiskConflict { .. } => &[
+            ("Compare", "c"),
+            ("Save a copy", "s"),
+            ("Reload", "r"),
+            ("Cancel", "escape"),
+        ],
+        Confirm::AiReview => &[("Open", "o"), ("Copy", "c"), ("Dismiss", "escape")],
+        Confirm::SaveFailed { .. } => &[("Retry", "r"), ("Save a copy", "s"), ("Cancel", "escape")],
+        Confirm::ReloadDisk { .. } => &[("Reload", "y"), ("Keep", "n")],
+        Confirm::ForgetVault { .. } => &[("Forget", "y"), ("Keep", "n")],
+        Confirm::CreateNote { .. } => &[("Create", "y"), ("Cancel", "n")],
+        Confirm::AiSend { .. } => &[("Send", "y"), ("Cancel", "n")],
+        Confirm::MakeVault { create: true, .. } => &[("Create", "y"), ("Cancel", "n")],
+        Confirm::MakeVault { create: false, .. } => &[("Open", "y"), ("Cancel", "n")],
+        Confirm::PlaceNote {
+            source: NoteSource::Draft,
+            ..
+        } => &[("Save", "y"), ("Cancel", "n")],
+        Confirm::PlaceNote { .. } => &[("Create", "y"), ("Cancel", "n")],
+        Confirm::Navigate(_) => &[("Discard", "y"), ("Keep", "n")],
+    };
+    pairs
+        .iter()
+        .map(|(label, key)| ConfirmButton { label, key })
+        .collect()
+}
+
+fn confirm_bar(
+    theme: &GuiTheme,
+    message: &str,
+    buttons: &[ConfirmButton],
+    entity: Entity<Shell>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut actions = div().flex().flex_row().mt(px(8.));
+    for button in buttons {
+        let key = button.key;
+        let click = entity.clone();
+        let hover_bg = theme.selected_background;
+        actions = actions.child(
+            div()
+                .mr(px(8.))
+                .mb(px(4.))
+                .px(px(8.))
+                .border_1()
+                .border_color(rgb(theme.border_active))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(hover_bg)))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    click.update(cx, |shell, cx| {
+                        cx.stop_propagation();
+                        let press = KeyPress {
+                            key,
+                            key_char: if key.chars().nth(1).is_none() {
+                                Some(key)
+                            } else {
+                                None
+                            },
+                            control: false,
+                            shift: false,
+                        };
+                        if shell.handle_press(press, cx) == Effect::Quit {
+                            cx.quit();
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(button.label.to_string()),
+        );
+    }
     div()
         .id("confirm-scroll")
         .absolute()
@@ -7377,7 +7549,11 @@ fn confirm_bar(theme: &GuiTheme, message: &str) -> gpui::Stateful<gpui::Div> {
         .border_1()
         .border_color(rgb(theme.border_active))
         .whitespace_normal()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(message.to_string())
+        .child(actions)
 }
 
 fn picker_body(
@@ -7385,19 +7561,27 @@ fn picker_body(
     entries: &[dd_vault_core::VaultEntry],
     selected: usize,
     notice: Option<String>,
+    entity: Entity<Shell>,
 ) -> gpui::Div {
-    let mut list = div().flex_1().flex().flex_col().overflow_hidden().p(px(8.));
+    let mut list = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .p(px(8.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        });
     if let Some(notice) = notice {
         list = list.child(div().text_color(rgb(theme.warning)).child(notice));
     }
     if entries.is_empty() {
         let actions = ["Create vault", "Open existing vault"];
-        return list.child("Create or open a vault").children(
-            actions
-                .iter()
-                .enumerate()
-                .map(|(index, label)| picker_row(theme, label, index == selected)),
-        );
+        return list
+            .child("Create or open a vault")
+            .children(actions.iter().enumerate().map(|(index, label)| {
+                picker_row(theme, label, index == selected, index, entity.clone())
+            }));
     }
     let labels: Vec<String> = entries
         .iter()
@@ -7409,19 +7593,44 @@ fn picker_body(
         "Open a vault  {}",
         list_count(selected, labels.len())
     ))
-    .children(shown.map(|(index, label)| picker_row(theme, label, index == selected)))
+    .children(
+        shown.map(|(index, label)| {
+            picker_row(theme, label, index == selected, index, entity.clone())
+        }),
+    )
 }
 
-fn picker_row(theme: &GuiTheme, label: &str, marked: bool) -> gpui::Div {
+fn picker_row(
+    theme: &GuiTheme,
+    label: &str,
+    marked: bool,
+    index: usize,
+    entity: Entity<Shell>,
+) -> gpui::Div {
+    let hover_bg = theme.body_background;
+    let text = label.to_string();
     div()
         .h(px(LINE))
         .overflow_hidden()
         .whitespace_nowrap()
+        .cursor_pointer()
         .when(marked, |row| {
             row.bg(rgb(theme.selected_background))
                 .text_color(rgb(theme.text_active_focus))
         })
-        .child(label.to_string())
+        .hover(move |style| style.bg(rgb(hover_bg)))
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            let clicks = event.click_count;
+            entity.update(cx, |shell, cx| {
+                cx.stop_propagation();
+                shell.picker_selected = index;
+                if clicks >= 2 {
+                    shell.activate_picker();
+                }
+                cx.notify();
+            });
+        })
+        .child(text)
 }
 
 fn vault_body(theme: &GuiTheme, panes: &VaultPanes, entity: Entity<Shell>) -> gpui::Div {
@@ -8526,6 +8735,9 @@ fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> 
         .text_color(rgb(theme.modal_text))
         .border_t_1()
         .border_color(rgb(theme.border_active))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .text_color(rgb(if view.warn {
@@ -8535,6 +8747,7 @@ fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> 
                 }))
                 .child(view.title),
         );
+    let rows = entity.clone();
     if let Some(cursor) = view.query_cursor {
         panel = panel.child(caret_row(
             theme,
@@ -8553,19 +8766,53 @@ fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> 
         ));
     }
     for line in view.lines {
-        panel = panel.child(
-            div()
-                .h(px(LINE))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .when(line.selected, |row| {
-                    row.bg(rgb(theme.selected_background))
-                        .text_color(rgb(theme.text_active_focus))
-                })
-                .child(line.text),
-        );
+        let hover_bg = theme.body_background;
+        let mut row = div()
+            .h(px(LINE))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .when(line.selected, |row| {
+                row.bg(rgb(theme.selected_background))
+                    .text_color(rgb(theme.text_active_focus))
+            })
+            .hover(move |style| style.bg(rgb(hover_bg)))
+            .child(marked_label(theme, &line.text));
+        if let Some(index) = line.index {
+            let click = rows.clone();
+            row = row
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                    let clicks = event.click_count;
+                    click.update(cx, |shell, cx| {
+                        cx.stop_propagation();
+                        if shell.choose_overlay_row(index, clicks) == Effect::Quit {
+                            cx.quit();
+                        }
+                        cx.notify();
+                    });
+                });
+        }
+        panel = panel.child(row);
     }
     panel
+}
+
+fn marked_label(theme: &GuiTheme, text: &str) -> gpui::Div {
+    let parts = marked_parts(text);
+    let mut row = div().flex().flex_row().overflow_hidden();
+    if parts.iter().all(|(_, marked)| !marked) {
+        return row.child(text.to_string());
+    }
+    for (part, marked) in parts {
+        let mut child = div().child(part);
+        if marked {
+            child = child
+                .text_color(rgb(theme.info))
+                .font_weight(FontWeight::BOLD);
+        }
+        row = row.child(child);
+    }
+    row
 }
 
 fn finder_empty_label(has_index: bool, indexing: bool, failed: bool) -> &'static str {
@@ -8651,6 +8898,7 @@ fn windowed(lines: &[String], selected: usize) -> Vec<OverlayLine> {
         .map(|(index, text)| OverlayLine {
             text: text.clone(),
             selected: index == selected,
+            index: Some(index),
         })
         .collect()
 }
@@ -9178,9 +9426,11 @@ fn appearance_sheet(theme: &GuiTheme, view: &AppearanceView, entity: Entity<Shel
     div()
         .absolute()
         .top(px(CHROME))
-        .right(px(0.))
         .bottom(px(CHROME))
-        .w(relative(0.7))
+        .when(view.full_width, |sheet| sheet.left(px(0.)).right(px(0.)))
+        .when(!view.full_width, |sheet| {
+            sheet.right(px(0.)).w(relative(0.7))
+        })
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -9216,7 +9466,7 @@ fn appearance_sheet(theme: &GuiTheme, view: &AppearanceView, entity: Entity<Shel
                         .flex_col()
                         .overflow_hidden()
                         .child(sheet_block(theme, &view.section, HEAD_H, false, true))
-                        .child(sheet_heading(theme, &view.hint))
+                        .child(hint_line(theme, &view.hint))
                         .child(content),
                 ),
         )
@@ -9269,6 +9519,22 @@ fn settings_nav(
         );
     }
     column
+}
+
+fn settings_sheet_is_full(body_cols: u16) -> bool {
+    body_cols < 160
+}
+
+fn hint_line(theme: &GuiTheme, text: &str) -> gpui::Div {
+    div()
+        .px(px(8.))
+        .whitespace_normal()
+        .text_color(rgb(theme.modal_header))
+        .child(if text.is_empty() {
+            " ".to_string()
+        } else {
+            text.to_string()
+        })
 }
 
 fn sheet_heading(theme: &GuiTheme, text: &str) -> gpui::Div {
@@ -9542,7 +9808,10 @@ fn register(paths: &Paths, vault: &Vault) -> Result<(), dd_vault_core::Error> {
 
 #[cfg(test)]
 mod chrome_tests {
-    use super::{caret_column, edit_line, leader_footer, point_in};
+    use super::{
+        Confirm, LeaveNext, caret_column, confirm_buttons, edit_line, leader_footer, point_in,
+        settings_sheet_is_full, windowed,
+    };
     use crate::chrome::{FooterKind, footer_line};
     use crate::commands::Leader;
     use crate::keys::KeyPress;
@@ -9652,5 +9921,36 @@ mod chrome_tests {
         assert!(line.contains("F1: Settings"));
         assert!(line.contains(cancel));
         assert!(leader_footer(Leader::None).is_none());
+    }
+
+    #[test]
+    fn windowed_rows_keep_the_list_index() {
+        let lines: Vec<String> = (0..20).map(|i| format!("row {i}")).collect();
+        let rows = windowed(&lines, 15);
+        assert!(rows.iter().any(|row| row.index == Some(15) && row.selected));
+        assert!(rows.iter().all(|row| row.index.is_some()));
+        assert!(rows.len() <= 8);
+    }
+
+    #[test]
+    fn delete_confirm_uses_trash_and_leave_uses_save() {
+        let delete = confirm_buttons(&Confirm::Delete {
+            rel: std::path::PathBuf::from("a.md"),
+        });
+        let keys: Vec<_> = delete.iter().map(|button| button.key).collect();
+        assert!(keys.contains(&"t"), "{keys:?}");
+        assert!(!keys.contains(&"y"), "{keys:?}");
+        let leave = confirm_buttons(&Confirm::Leave {
+            next: LeaveNext::Quit,
+        });
+        assert!(leave.iter().any(|button| button.key == "s"));
+        assert!(leave.iter().any(|button| button.key == "d"));
+        assert!(!leave.iter().any(|button| button.key == "y"));
+    }
+
+    #[test]
+    fn a_narrow_window_uses_the_full_settings_sheet() {
+        assert!(settings_sheet_is_full(144));
+        assert!(!settings_sheet_is_full(200));
     }
 }
