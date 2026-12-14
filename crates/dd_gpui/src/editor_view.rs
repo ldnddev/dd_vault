@@ -64,6 +64,10 @@ pub struct SessionWrite<'a> {
     pub explore: bool,
     pub tree_split: u16,
     pub preview_split: u16,
+    pub tree_expanded: Vec<String>,
+    pub tree_selected: Option<String>,
+    pub tree_top: Option<String>,
+    pub tree_place: bool,
 }
 
 /// Update the fields this window owns. `preview` is the split under the editor.
@@ -80,6 +84,10 @@ pub fn remember_session(session: &mut Session, write: SessionWrite<'_>) {
     session.explore = write.explore;
     session.tree_split = write.tree_split;
     session.preview_split = write.preview_split;
+    session.tree_expanded = write.tree_expanded;
+    session.tree_selected = write.tree_selected;
+    session.tree_top = write.tree_top;
+    session.tree_place = write.tree_place;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +344,10 @@ mod tests {
                 explore: false,
                 tree_split: 0,
                 preview_split: 0,
+                tree_expanded: Vec::new(),
+                tree_selected: None,
+                tree_top: None,
+                tree_place: false,
             },
         );
         assert_eq!(session.note.as_deref(), Some("n.md"));
@@ -358,6 +370,10 @@ mod tests {
                 explore: false,
                 tree_split: 0,
                 preview_split: 0,
+                tree_expanded: Vec::new(),
+                tree_selected: None,
+                tree_top: None,
+                tree_place: false,
             },
         );
         assert_eq!(session.preview, Some(true));
@@ -378,6 +394,10 @@ mod tests {
                 explore: true,
                 tree_split: 14,
                 preview_split: 8,
+                tree_expanded: vec!["notes".into()],
+                tree_selected: Some("notes/n.md".into()),
+                tree_top: None,
+                tree_place: true,
             },
         );
         assert!(!session.zen);
@@ -385,5 +405,7 @@ mod tests {
         assert!(session.explore);
         assert_eq!(session.tree_split, 14);
         assert_eq!(session.preview_split, 8);
+        assert!(session.tree_place);
+        assert_eq!(session.tree_selected.as_deref(), Some("notes/n.md"));
     }
 }

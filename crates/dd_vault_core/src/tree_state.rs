@@ -1,5 +1,6 @@
-//! Folder drill-down for a vault tree. Both the TUI and the desktop window use this.
+//! Expand-in-place vault tree. Both the TUI and the desktop window use this.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::{walk_tree, FsNode, NodeKind, Vault};
@@ -10,42 +11,83 @@ pub struct VisibleRow {
     pub name: String,
     pub kind: NodeKind,
     pub prefix: String,
+    pub depth: usize,
+    pub expanded: bool,
+    /// Parent label shown beside a filter result.
+    pub hint: String,
+    /// `●` on the open note, `•` on a collapsed folder that contains it.
+    pub marker: Option<char>,
+    /// The vault root row. It is not a directory on disk.
+    pub root: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+struct Place {
+    expanded: BTreeSet<PathBuf>,
+    selected: Option<PathBuf>,
+    top: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TreeState {
     pub roots: Vec<FsNode>,
-    /// Folder whose children fill the pane. Empty is the vault root.
-    pub cwd: PathBuf,
+    pub root_label: String,
+    pub expanded: BTreeSet<PathBuf>,
     pub selected: usize,
     pub scroll: usize,
+    /// Vault-relative path of the note open in the editor.
+    pub open_rel: Option<PathBuf>,
     pub filter: String,
-    /// Character index into [`Self::filter`].
     pub filter_cursor: usize,
     pub filtering: bool,
-    /// Selection to restore when a vault-wide filter is cancelled.
-    filter_anchor: Option<PathBuf>,
+    filter_anchor: Option<Place>,
 }
 
-impl TreeState {
-    pub fn load(vault: &Vault) -> Self {
+impl Default for TreeState {
+    fn default() -> Self {
         Self {
-            roots: walk_tree(&vault.root).unwrap_or_default(),
-            cwd: PathBuf::new(),
+            roots: Vec::new(),
+            root_label: "vault".into(),
+            expanded: BTreeSet::new(),
             selected: 0,
             scroll: 0,
+            open_rel: None,
             filter: String::new(),
             filter_cursor: 0,
             filtering: false,
             filter_anchor: None,
         }
     }
+}
+
+impl TreeState {
+    pub fn load(vault: &Vault) -> Self {
+        let mut tree = Self {
+            roots: walk_tree(&vault.root).unwrap_or_default(),
+            root_label: vault.name.clone(),
+            ..Self::default()
+        };
+        if find_node(&tree.roots, Path::new("notes")).is_some_and(|node| node.is_dir()) {
+            tree.expanded.insert(PathBuf::from("notes"));
+            tree.select_rel(Path::new("notes"));
+        }
+        tree
+    }
 
     pub fn reload(&mut self, vault: &Vault) {
         let keep = self.selected_rel();
-        let cwd = self.cwd.clone();
+        let open = self.open_rel.clone();
         self.roots = walk_tree(&vault.root).unwrap_or_default();
-        self.cwd = self.resolve_cwd(&cwd);
+        self.root_label = vault.name.clone();
+        self.expanded
+            .retain(|path| find_node(&self.roots, path).is_some_and(|node| node.is_dir()));
+        if let Some(rel) = open {
+            if find_node(&self.roots, &rel).is_some() {
+                self.open_rel = Some(rel);
+            } else {
+                self.open_rel = None;
+            }
+        }
         if let Some(rel) = keep {
             self.select_rel(&rel);
         } else {
@@ -67,40 +109,70 @@ impl TreeState {
                         .then_with(|| a.rel.cmp(&b.rel))
                 })
             });
+            assign_hints(&mut out);
             return out;
         }
-        let mut out = Vec::new();
-        if !self.cwd.as_os_str().is_empty() {
-            let parent = self
-                .cwd
-                .parent()
-                .map(Path::to_path_buf)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_default();
-            out.push(VisibleRow {
-                rel: parent,
-                name: "..".to_string(),
-                kind: NodeKind::Dir,
-                prefix: "  ".to_string(),
-            });
-        }
-        for node in children_of(&self.roots, &self.cwd) {
-            out.push(row_for(node, false));
-        }
+        let mut out = vec![self.root_row()];
+        walk_visible(
+            &self.roots,
+            1,
+            &self.expanded,
+            self.open_rel.as_deref(),
+            &mut out,
+        );
         out
+    }
+
+    pub fn shape_key(&self) -> String {
+        self.expanded
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn expanded_list(&self) -> Vec<String> {
+        self.expanded
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect()
+    }
+
+    pub fn top_rel(&self) -> Option<PathBuf> {
+        self.visible().get(self.scroll).map(|row| row.rel.clone())
+    }
+
+    /// Replace expansion, selection, and scroll. Missing paths are ignored.
+    pub fn restore_place(
+        &mut self,
+        expanded: &[String],
+        selected: Option<&str>,
+        top: Option<&str>,
+    ) {
+        self.expanded = expanded
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| find_node(&self.roots, path).is_some_and(|node| node.is_dir()))
+            .collect();
+        if let Some(rel) = selected {
+            self.select_rel(Path::new(rel));
+        }
+        if let Some(rel) = top {
+            self.scroll_to_path(Path::new(rel));
+        }
     }
 
     pub fn find_file(&self, name: &str) -> Option<PathBuf> {
         fn walk(nodes: &[FsNode], want: &str) -> Option<PathBuf> {
             let want_stem = want.trim_end_matches(".md");
-            for n in nodes {
-                if n.kind != NodeKind::Dir {
-                    let stem = n.name.trim_end_matches(".md");
-                    if n.name == want || stem.eq_ignore_ascii_case(want_stem) {
-                        return Some(n.rel.clone());
+            for node in nodes {
+                if node.kind != NodeKind::Dir {
+                    let stem = node.name.trim_end_matches(".md");
+                    if node.name == want || stem.eq_ignore_ascii_case(want_stem) {
+                        return Some(node.rel.clone());
                     }
                 }
-                if let Some(found) = walk(&n.children, want) {
+                if let Some(found) = walk(&node.children, want) {
                     return Some(found);
                 }
             }
@@ -110,7 +182,7 @@ impl TreeState {
     }
 
     pub fn selected_rel(&self) -> Option<PathBuf> {
-        self.visible().get(self.selected).map(|r| r.rel.clone())
+        self.visible().get(self.selected).map(|row| row.rel.clone())
     }
 
     pub fn selected_row(&self) -> Option<VisibleRow> {
@@ -119,8 +191,8 @@ impl TreeState {
 
     pub fn select_rel(&mut self, rel: &Path) {
         let rows = self.visible();
-        if let Some(i) = rows.iter().position(|r| r.rel == rel) {
-            self.selected = i;
+        if let Some(index) = rows.iter().position(|row| row.rel == rel) {
+            self.selected = index;
         } else {
             self.selected = self.selected.min(rows.len().saturating_sub(1));
         }
@@ -161,71 +233,132 @@ impl TreeState {
         }
     }
 
-    /// Open the selected folder as the pane's listing.
+    /// `l` / Right. Expand a closed folder. On an open folder, select its first child.
     pub fn enter(&mut self) {
         let Some(row) = self.selected_row() else {
             return;
         };
-        if row.name == ".." || row.kind != NodeKind::Dir {
+        if row.root || (row.kind == NodeKind::Dir && row.expanded) {
+            self.descend();
             return;
         }
-        let dest = row.rel.clone();
-        self.dismiss_filter();
-        self.cwd = dest;
-        self.selected = 0;
-        self.scroll = 0;
+        if row.kind == NodeKind::Dir {
+            self.expanded.insert(row.rel);
+        }
     }
 
-    /// Return to the parent folder and select the one we left.
-    /// While a filter is showing, this cancels the filter instead.
+    /// `h` / Left. Collapse an open folder. Otherwise select its parent.
+    /// A filter cancels instead of moving.
     pub fn leave(&mut self) {
         if self.filtering || !self.filter.is_empty() {
             self.cancel_filter();
             return;
         }
-        if self.cwd.as_os_str().is_empty() {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        if row.root {
             return;
         }
-        let current = self.cwd.clone();
-        self.cwd = current
+        if row.kind == NodeKind::Dir && row.expanded {
+            self.expanded.remove(&row.rel);
+            return;
+        }
+        let parent = row
+            .rel
             .parent()
+            .filter(|path| !path.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_default();
-        self.scroll = 0;
-        self.selected = 0;
-        self.select_rel(&current);
+        self.select_rel(&parent);
     }
 
-    /// Show `rel` in its parent folder. Used when a note is opened.
-    pub fn reveal(&mut self, rel: &Path) {
-        let parent = rel
-            .parent()
-            .map(Path::to_path_buf)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_default();
-        self.cwd = self.resolve_cwd(&parent);
+    /// Enter toggles a folder. The root stays open and moves to its first child.
+    pub fn toggle_selected(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        if row.root {
+            self.descend();
+            return;
+        }
+        if row.kind != NodeKind::Dir {
+            return;
+        }
+        if self.expanded.contains(&row.rel) {
+            self.expanded.remove(&row.rel);
+        } else {
+            self.expanded.insert(row.rel);
+        }
+    }
+
+    pub fn toggle_at(&mut self, index: usize) {
+        let n = self.visible().len();
+        if index >= n {
+            return;
+        }
+        self.selected = index;
+        self.toggle_selected();
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.selected = 0;
         self.scroll = 0;
+    }
+
+    /// Expand to the open note and select it. No-op when nothing is open.
+    pub fn reveal_open(&mut self) {
+        let Some(rel) = self.open_rel.clone() else {
+            return;
+        };
+        self.expand_ancestors(&rel);
+        self.select_rel(&rel);
+    }
+
+    /// Remember which note is open and expand its parents. Selection stays put.
+    pub fn mark_open(&mut self, rel: &Path) {
+        self.expand_ancestors(rel);
+        self.open_rel = Some(rel.to_path_buf());
+    }
+
+    /// Expand parents, select `rel`, and move the open-note marker.
+    pub fn reveal(&mut self, rel: &Path) {
+        self.mark_open(rel);
+        self.select_rel(rel);
+    }
+
+    /// Expand parents and select `rel` without moving the open-note marker.
+    pub fn follow(&mut self, rel: &Path) {
+        self.expand_ancestors(rel);
         self.select_rel(rel);
     }
 
     pub fn begin_filter(&mut self) {
-        if self.filter.is_empty() {
-            self.filter_anchor = self.selected_rel();
+        if self.filter_anchor.is_none() {
+            self.filter_anchor = Some(Place {
+                expanded: self.expanded.clone(),
+                selected: self.selected_rel(),
+                top: self.top_rel(),
+            });
         }
         self.filtering = true;
     }
 
     pub fn cancel_filter(&mut self) {
-        let anchor = self.filter_anchor.take();
+        let place = self.filter_anchor.take();
         self.filter.clear();
         self.filter_cursor = 0;
         self.filtering = false;
-        self.scroll = 0;
-        if let Some(rel) = anchor {
-            self.select_rel(&rel);
-        } else {
-            self.selected = 0;
+        if let Some(place) = place {
+            self.expanded = place.expanded;
+            self.scroll = 0;
+            if let Some(rel) = place.selected {
+                self.select_rel(&rel);
+            }
+            if let Some(rel) = place.top {
+                self.scroll_to_path(&rel);
+            }
         }
     }
 
@@ -236,34 +369,211 @@ impl TreeState {
         self.filter_anchor = None;
     }
 
-    pub fn parent_rel_for_new(&self) -> PathBuf {
-        self.cwd.clone()
+    /// Leave the filter on the highlighted row.
+    /// A folder is expanded and selected. A file is returned so the caller can open it.
+    /// The vault root just closes the filter.
+    pub fn accept_filter(&mut self) -> Option<PathBuf> {
+        let row = self.selected_row();
+        let place = self.filter_anchor.take();
+        self.filter.clear();
+        self.filter_cursor = 0;
+        self.filtering = false;
+        if let Some(place) = place {
+            self.expanded = place.expanded;
+        }
+        let row = row?;
+        if row.root {
+            return None;
+        }
+        let rel = row.rel;
+        let is_dir = row.kind == NodeKind::Dir;
+        self.expand_ancestors(&rel);
+        if is_dir {
+            self.expanded.insert(rel.clone());
+            self.select_rel(&rel);
+            None
+        } else {
+            Some(rel)
+        }
     }
 
-    fn resolve_cwd(&self, cwd: &Path) -> PathBuf {
-        if cwd.as_os_str().is_empty() {
+    /// Create inside a selected folder, or beside a selected file.
+    /// The vault root creates at the top level.
+    pub fn parent_rel_for_new(&self) -> PathBuf {
+        let Some(row) = self.selected_row() else {
             return PathBuf::new();
+        };
+        if row.root || row.kind == NodeKind::Dir {
+            return row.rel;
         }
-        if find_node(&self.roots, cwd).is_some_and(|node| node.is_dir()) {
-            return cwd.to_path_buf();
+        row.rel
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    fn descend(&mut self) {
+        let rows = self.visible();
+        let Some(row) = rows.get(self.selected) else {
+            return;
+        };
+        let next = self.selected + 1;
+        if rows.get(next).is_some_and(|child| child.depth > row.depth) {
+            self.selected = next;
         }
-        match cwd.parent() {
-            Some(parent) => self.resolve_cwd(parent),
-            None => PathBuf::new(),
+    }
+
+    fn expand_ancestors(&mut self, rel: &Path) {
+        let mut acc = PathBuf::new();
+        let Some(parent) = rel.parent() else {
+            return;
+        };
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        for component in parent.components() {
+            acc.push(component);
+            if find_node(&self.roots, &acc).is_some_and(|node| node.is_dir()) {
+                self.expanded.insert(acc.clone());
+            }
+        }
+    }
+
+    fn scroll_to_path(&mut self, rel: &Path) {
+        let rows = self.visible();
+        if let Some(index) = rows.iter().position(|row| row.rel == rel) {
+            self.scroll = index;
+        }
+    }
+
+    fn root_row(&self) -> VisibleRow {
+        VisibleRow {
+            rel: PathBuf::new(),
+            name: self.root_label.clone(),
+            kind: NodeKind::Dir,
+            prefix: " ▾ ".to_string(),
+            depth: 0,
+            expanded: true,
+            hint: String::new(),
+            marker: None,
+            root: true,
         }
     }
 }
 
-fn children_of<'a>(nodes: &'a [FsNode], cwd: &Path) -> &'a [FsNode] {
-    if cwd.as_os_str().is_empty() {
-        return nodes;
+fn walk_visible(
+    nodes: &[FsNode],
+    depth: usize,
+    expanded: &BTreeSet<PathBuf>,
+    open: Option<&Path>,
+    out: &mut Vec<VisibleRow>,
+) {
+    for node in nodes {
+        let is_dir = node.is_dir();
+        let is_open = is_dir && expanded.contains(&node.rel);
+        let contains = open.is_some_and(|path| path.starts_with(&node.rel) && path != node.rel);
+        let marker = if !is_dir && open == Some(node.rel.as_path()) {
+            Some('●')
+        } else if is_dir && !is_open && contains {
+            Some('•')
+        } else {
+            None
+        };
+        out.push(row_for(node, depth, is_open, marker));
+        if is_open {
+            walk_visible(&node.children, depth + 1, expanded, open, out);
+        }
     }
-    find_node(nodes, cwd)
-        .map(|node| node.children.as_slice())
-        .unwrap_or(&[])
+}
+
+fn row_for(node: &FsNode, depth: usize, expanded: bool, marker: Option<char>) -> VisibleRow {
+    let mut name = node.name.clone();
+    if node.is_dir() && !name.ends_with('/') {
+        name.push('/');
+    }
+    VisibleRow {
+        rel: node.rel.clone(),
+        name,
+        kind: node.kind,
+        prefix: row_prefix(depth, node.is_dir(), expanded, marker),
+        depth,
+        expanded,
+        hint: String::new(),
+        marker,
+        root: false,
+    }
+}
+
+fn row_prefix(depth: usize, is_dir: bool, expanded: bool, marker: Option<char>) -> String {
+    let indent = "  ".repeat(depth);
+    let mark = marker.unwrap_or(' ');
+    let glyph = if is_dir {
+        if expanded {
+            "▾ "
+        } else {
+            "▸ "
+        }
+    } else {
+        "  "
+    };
+    format!("{indent}{mark}{glyph}")
+}
+
+fn collect_matches(nodes: &[FsNode], query: &str, out: &mut Vec<VisibleRow>) {
+    let query = query.to_lowercase();
+    for node in nodes {
+        let rel = node.rel.display().to_string().to_lowercase();
+        if node.name.to_lowercase().contains(&query) || rel.contains(&query) {
+            out.push(row_for(node, 0, false, None));
+        }
+        if node.is_dir() {
+            collect_matches(&node.children, &query, out);
+        }
+    }
+}
+
+fn assign_hints(rows: &mut [VisibleRow]) {
+    let mut full = false;
+    loop {
+        let mut seen = BTreeSet::new();
+        let mut clash = false;
+        for row in rows.iter() {
+            let hint = parent_hint(&row.rel, full);
+            if !seen.insert((row.name.clone(), hint)) {
+                clash = true;
+                break;
+            }
+        }
+        if !clash || full {
+            break;
+        }
+        full = true;
+    }
+    for row in rows.iter_mut() {
+        row.hint = parent_hint(&row.rel, full);
+        row.prefix = "  ".to_string();
+        row.marker = None;
+    }
+}
+
+fn parent_hint(rel: &Path, full: bool) -> String {
+    let Some(parent) = rel.parent().filter(|path| !path.as_os_str().is_empty()) else {
+        return "/".to_string();
+    };
+    if full {
+        return format!("{}/", parent.display());
+    }
+    parent
+        .file_name()
+        .map(|name| format!("{}/", name.to_string_lossy()))
+        .unwrap_or_else(|| "/".to_string())
 }
 
 fn find_node<'a>(nodes: &'a [FsNode], rel: &Path) -> Option<&'a FsNode> {
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
     for node in nodes {
         if node.rel == rel {
             return Some(node);
@@ -275,39 +585,6 @@ fn find_node<'a>(nodes: &'a [FsNode], rel: &Path) -> Option<&'a FsNode> {
         }
     }
     None
-}
-
-fn collect_matches(nodes: &[FsNode], query: &str, out: &mut Vec<VisibleRow>) {
-    let q = query.to_lowercase();
-    for node in nodes {
-        if node.name.to_lowercase().contains(&q) {
-            out.push(row_for(node, true));
-        }
-        if node.is_dir() {
-            collect_matches(&node.children, query, out);
-        }
-    }
-}
-
-fn row_for(node: &FsNode, full_path: bool) -> VisibleRow {
-    let mut name = if full_path {
-        node.rel.display().to_string()
-    } else {
-        node.name.clone()
-    };
-    if node.is_dir() && !name.ends_with('/') {
-        name.push('/');
-    }
-    VisibleRow {
-        rel: node.rel.clone(),
-        name,
-        kind: node.kind,
-        prefix: if node.is_dir() {
-            "▸ ".to_string()
-        } else {
-            "  ".to_string()
-        },
-    }
 }
 
 /// Columns left for a row label after the 2-column marker and an optional scrollbar.
@@ -421,4 +698,177 @@ pub fn tree_title_text(
     }
     let body_room = (width - suffix_len).saturating_sub(1);
     format!(" {}{suffix}", left_ellipsis(&body, body_room))
+}
+
+/// Shown when a filter matches nothing.
+pub const FILTER_EMPTY: &str = "No matching files or folders · Esc to return";
+
+/// Text shown for one row inside `width` columns, prefix included.
+pub fn row_label(row: &VisibleRow, width: usize) -> String {
+    let prefix_cols = row.prefix.chars().count();
+    let room = width.saturating_sub(prefix_cols);
+    let body = if row.hint.is_empty() {
+        row.name.clone()
+    } else {
+        format!("{}  {}", row.name, row.hint)
+    };
+    format!("{}{}", row.prefix, middle_ellipsis(&body, room.max(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str, rel: &str, children: Vec<FsNode>) -> FsNode {
+        FsNode {
+            name: name.into(),
+            rel: PathBuf::from(rel),
+            kind: NodeKind::Dir,
+            children,
+        }
+    }
+
+    fn file(name: &str, rel: &str) -> FsNode {
+        FsNode {
+            name: name.into(),
+            rel: PathBuf::from(rel),
+            kind: NodeKind::File,
+            children: Vec::new(),
+        }
+    }
+
+    fn sample() -> TreeState {
+        let mut tree = TreeState {
+            root_label: "vault".into(),
+            roots: vec![
+                dir(
+                    "notes",
+                    "notes",
+                    vec![
+                        dir(
+                            "projects",
+                            "notes/projects",
+                            vec![
+                                dir(
+                                    "Atlas",
+                                    "notes/projects/Atlas",
+                                    vec![file("Plan.md", "notes/projects/Atlas/Plan.md")],
+                                ),
+                                dir(
+                                    "Beacon",
+                                    "notes/projects/Beacon",
+                                    vec![file("Plan.md", "notes/projects/Beacon/Plan.md")],
+                                ),
+                            ],
+                        ),
+                        file("hello.md", "notes/hello.md"),
+                    ],
+                ),
+                dir("assets", "assets", vec![]),
+            ],
+            ..TreeState::default()
+        };
+        tree.expanded.insert(PathBuf::from("notes"));
+        tree
+    }
+
+    fn names(tree: &TreeState) -> Vec<String> {
+        tree.visible().into_iter().map(|row| row.name).collect()
+    }
+
+    #[test]
+    fn notes_start_open_and_assets_stay_closed() {
+        let tree = sample();
+        let names = names(&tree);
+        assert!(names.iter().any(|name| name == "vault"));
+        assert!(names.iter().any(|name| name == "notes/"));
+        assert!(names.iter().any(|name| name == "hello.md"));
+        assert!(names.iter().any(|name| name == "projects/"));
+        assert!(!names.iter().any(|name| name == "Plan.md"));
+        assert!(names.iter().any(|name| name == "assets/"));
+        assert!(!names.iter().any(|name| name == ".."));
+    }
+
+    #[test]
+    fn right_descends_and_left_collapses() {
+        let mut tree = sample();
+        tree.select_rel(Path::new("notes"));
+        tree.enter();
+        assert_eq!(
+            tree.selected_rel().as_deref(),
+            Some(Path::new("notes/projects"))
+        );
+        tree.leave();
+        assert!(tree.expanded.contains(Path::new("notes")));
+        tree.select_rel(Path::new("notes"));
+        tree.leave();
+        assert!(!tree.expanded.contains(Path::new("notes")));
+        assert!(!names(&tree).iter().any(|name| name == "hello.md"));
+        assert!(names(&tree).iter().any(|name| name == "assets/"));
+    }
+
+    #[test]
+    fn reveal_keeps_the_other_branch_and_marks_the_note() {
+        let mut tree = sample();
+        tree.expanded.insert(PathBuf::from("notes/projects"));
+        tree.expanded.insert(PathBuf::from("notes/projects/Atlas"));
+        tree.reveal(Path::new("notes/projects/Beacon/Plan.md"));
+        let rows = tree.visible();
+        assert!(rows.iter().any(|row| row.name == "Atlas/"));
+        assert!(rows
+            .iter()
+            .any(|row| { row.rel.ends_with("Beacon/Plan.md") && row.marker == Some('●') }));
+        assert_eq!(
+            tree.selected_rel().as_deref(),
+            Some(Path::new("notes/projects/Beacon/Plan.md"))
+        );
+        tree.leave();
+        tree.leave();
+        let collapsed = tree
+            .visible()
+            .into_iter()
+            .find(|row| row.name == "Beacon/")
+            .expect("beacon");
+        assert_eq!(collapsed.marker, Some('•'));
+    }
+
+    #[test]
+    fn filter_distinguishes_two_plans_and_cancel_restores() {
+        let mut tree = sample();
+        tree.expanded.insert(PathBuf::from("notes/projects"));
+        tree.select_rel(Path::new("notes/projects"));
+        let top = tree.top_rel();
+        tree.begin_filter();
+        tree.filter = "plan".into();
+        let rows = tree.visible();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.name == "Plan.md"));
+        let hints: Vec<_> = rows.iter().map(|row| row.hint.as_str()).collect();
+        assert!(hints.contains(&"Atlas/"), "{hints:?}");
+        assert!(hints.contains(&"Beacon/"), "{hints:?}");
+        tree.cancel_filter();
+        assert!(tree.filter.is_empty());
+        assert_eq!(
+            tree.selected_rel().as_deref(),
+            Some(Path::new("notes/projects"))
+        );
+        assert_eq!(tree.top_rel(), top);
+        assert!(tree.expanded.contains(Path::new("notes/projects")));
+    }
+
+    #[test]
+    fn accept_filter_opens_the_folder_without_dropping_atlas() {
+        let mut tree = sample();
+        tree.expanded.insert(PathBuf::from("notes/projects/Atlas"));
+        tree.begin_filter();
+        tree.filter = "beacon".into();
+        tree.selected = 0;
+        assert!(tree.accept_filter().is_none());
+        assert!(tree.expanded.contains(Path::new("notes/projects/Beacon")));
+        assert!(tree.expanded.contains(Path::new("notes/projects/Atlas")));
+        assert_eq!(
+            tree.selected_rel().as_deref(),
+            Some(Path::new("notes/projects/Beacon"))
+        );
+    }
 }

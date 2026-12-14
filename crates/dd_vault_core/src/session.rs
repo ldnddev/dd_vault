@@ -35,6 +35,16 @@ pub struct Session {
     pub explore: bool,
     #[serde(default)]
     pub pane: Option<String>,
+    /// Expanded folder paths. Empty is real only when `tree_place` is set.
+    #[serde(default)]
+    pub tree_expanded: Vec<String>,
+    #[serde(default)]
+    pub tree_selected: Option<String>,
+    #[serde(default)]
+    pub tree_top: Option<String>,
+    /// True once this session has stored a tree place, including a fully collapsed tree.
+    #[serde(default)]
+    pub tree_place: bool,
 }
 
 impl Session {

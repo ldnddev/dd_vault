@@ -51,7 +51,8 @@ pub use session::Session;
 pub use skip::{skip_dir_name, skip_entry_name, skip_file_name};
 pub use tree::{walk_tree, FsNode, NodeKind};
 pub use tree_state::{
-    left_ellipsis, middle_ellipsis, name_column_budget, tree_title_text, TreeState, VisibleRow,
+    left_ellipsis, middle_ellipsis, name_column_budget, row_label, tree_title_text, TreeState,
+    VisibleRow, FILTER_EMPTY,
 };
 pub use vault::{init, open, Vault, DEFAULT_VAULT_CONFIG, GITIGNORE};
 

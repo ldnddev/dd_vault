@@ -15,9 +15,9 @@ use dd_vault_core::{
     ReindexReport, ResolvedLink, Session, TreeState, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
     is_external_url, launch_default_app, link_at, load_secret_patterns, marked_parts,
-    middle_ellipsis, name_column_budget, notes_file_rel, parse_note, read_vault_bytes,
-    read_vault_text, remap_moved_path, rename_entry, status, today_ymd, trash_entry,
-    tree_title_text, usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
+    middle_ellipsis, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
+    remap_moved_path, rename_entry, status, today_ymd, trash_entry, tree_title_text,
+    usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -374,6 +374,8 @@ pub struct Shell {
     measured_mono: String,
     body_cols: u16,
     tree_px: f32,
+    /// Last tree click: path, and whether it hit the triangle.
+    tree_click: Option<(PathBuf, bool)>,
 }
 
 #[derive(Clone)]
@@ -407,6 +409,7 @@ struct TreeView {
     port: ScrollHandle,
     content_h: f32,
     origin: usize,
+    empty: bool,
 }
 
 struct VaultPanes {
@@ -733,6 +736,7 @@ impl Shell {
             measured_mono: String::new(),
             body_cols: 120,
             tree_px: 0.,
+            tree_click: None,
         };
         if shell.open.as_ref().is_some_and(|open| open.zen) {
             shell.ai.collapse();
@@ -965,24 +969,24 @@ impl Shell {
             open.tree.scroll = max_scroll;
         }
         let cols = ((tree_px / (char_w / px(1.)).max(1.0)).floor() as usize).clamp(4, 200);
-        let budget = name_column_budget(cols as u16, rows_fit as u16, visible.len()).max(1);
-        let label = if open.tree.cwd.as_os_str().is_empty() {
-            open.vault.name.clone()
-        } else {
-            format!("/{}", open.tree.cwd.display())
-        };
+        let scroll = visible.len() > rows_fit.max(1);
+        let label_cols = cols.saturating_sub(usize::from(scroll));
+        let label = open.vault.name.clone();
         let clipped = visible.get(open.tree.selected).and_then(|row| {
-            if row.name == ".." || row.name.chars().count() <= budget {
-                None
-            } else {
+            let room = label_cols.saturating_sub(row.prefix.chars().count());
+            let body = tree_row_body(row);
+            if body.chars().count() > room && !row.rel.as_os_str().is_empty() {
                 Some(row.rel.display().to_string())
+            } else {
+                None
             }
         });
+        let count = visible.iter().filter(|row| !row.root).count();
         let title = tree_title_text(
             &label,
             &open.tree.filter,
             clipped.as_deref(),
-            Some(visible.len()),
+            Some(count),
             cols,
         );
         let selected = open.tree.selected;
@@ -993,9 +997,12 @@ impl Shell {
             .skip(start)
             .take(rows_fit.max(1))
             .map(|(i, row)| {
-                let name = middle_ellipsis(&row.name, budget);
+                let room = label_cols.saturating_sub(row.prefix.chars().count()).max(1);
+                let name = middle_ellipsis(&tree_row_body(row), room);
                 let color = if i == selected {
                     theme.text_active_focus
+                } else if row.marker.is_some() {
+                    theme.info
                 } else {
                     match row.kind {
                         NodeKind::Dir => theme.folders,
@@ -1022,6 +1029,7 @@ impl Shell {
         let offset = open.tree.scroll as f32;
         let focused = open.pane_tree;
         let origin = open.tree.scroll;
+        let empty = !open.tree.filter.is_empty() && visible.is_empty();
         let port = self.tree_port.handle.clone();
         self.tree_port.push_px(offset * LINE);
         TreeView {
@@ -1040,6 +1048,7 @@ impl Shell {
             port,
             content_h: (total * LINE).max(1.0),
             origin,
+            empty,
         }
     }
 
@@ -1900,6 +1909,17 @@ impl Shell {
             return Effect::None;
         }
         let on_tree = self.open.as_ref().is_some_and(|open| open.pane_tree);
+        if on_tree && press.key == "escape" {
+            let narrow = (1..80).contains(&self.body_cols);
+            if let Some(open) = &mut self.open {
+                open.pane_tree = false;
+                if narrow {
+                    open.explore = false;
+                }
+            }
+            self.persist();
+            return Effect::None;
+        }
         if on_tree {
             self.handle_tree(press)
         } else if self.editor_is_blank() && !press.control {
@@ -2341,27 +2361,65 @@ impl Shell {
     }
 
     fn handle_filter(&mut self, press: KeyPress<'_>) -> Effect {
-        let Some(open) = &mut self.open else {
-            return Effect::None;
-        };
+        let rows = self.tree_rows.max(1);
         match filter_key(press) {
-            FilterKey::Cancel => open.tree.cancel_filter(),
-            FilterKey::Stop => open.tree.filtering = false,
+            FilterKey::Cancel => {
+                if let Some(open) = &mut self.open {
+                    open.tree.cancel_filter();
+                }
+            }
+            FilterKey::Open => {
+                let rel = self
+                    .open
+                    .as_mut()
+                    .and_then(|open| open.tree.accept_filter());
+                if let Some(rel) = rel {
+                    self.open_path(rel);
+                }
+            }
+            FilterKey::Move(delta) => {
+                if let Some(open) = &mut self.open {
+                    open.tree.move_by(delta);
+                    open.tree.ensure_visible(rows);
+                }
+            }
             FilterKey::Backspace => {
-                line_backspace(&mut open.tree.filter, &mut open.tree.filter_cursor);
-                open.tree.selected = 0;
+                if let Some(open) = &mut self.open {
+                    line_backspace(&mut open.tree.filter, &mut open.tree.filter_cursor);
+                    open.tree.selected = 0;
+                }
             }
             FilterKey::Delete => {
-                line_delete(&mut open.tree.filter, &mut open.tree.filter_cursor);
-                open.tree.selected = 0;
+                if let Some(open) = &mut self.open {
+                    line_delete(&mut open.tree.filter, &mut open.tree.filter_cursor);
+                    open.tree.selected = 0;
+                }
             }
-            FilterKey::Left => line_left(&mut open.tree.filter_cursor),
-            FilterKey::Right => line_right(&open.tree.filter, &mut open.tree.filter_cursor),
-            FilterKey::Home => line_home(&mut open.tree.filter_cursor),
-            FilterKey::End => line_end(&open.tree.filter, &mut open.tree.filter_cursor),
+            FilterKey::Left => {
+                if let Some(open) = &mut self.open {
+                    line_left(&mut open.tree.filter_cursor);
+                }
+            }
+            FilterKey::Right => {
+                if let Some(open) = &mut self.open {
+                    line_right(&open.tree.filter, &mut open.tree.filter_cursor);
+                }
+            }
+            FilterKey::Home => {
+                if let Some(open) = &mut self.open {
+                    line_home(&mut open.tree.filter_cursor);
+                }
+            }
+            FilterKey::End => {
+                if let Some(open) = &mut self.open {
+                    line_end(&open.tree.filter, &mut open.tree.filter_cursor);
+                }
+            }
             FilterKey::Type(ch) => {
-                line_insert(&mut open.tree.filter, &mut open.tree.filter_cursor, ch);
-                open.tree.selected = 0;
+                if let Some(open) = &mut self.open {
+                    line_insert(&mut open.tree.filter, &mut open.tree.filter_cursor, ch);
+                    open.tree.selected = 0;
+                }
             }
             FilterKey::Ignore => {}
         }
@@ -2376,6 +2434,10 @@ impl Shell {
         match tree_key(press) {
             TreeKey::Move(delta) => {
                 open.tree.move_by(delta);
+                open.tree.ensure_visible(rows);
+            }
+            TreeKey::Page(sign) => {
+                open.tree.move_by(sign * rows as i32);
                 open.tree.ensure_visible(rows);
             }
             TreeKey::Home => {
@@ -2399,29 +2461,34 @@ impl Shell {
     }
 
     fn activate_tree(&mut self) -> Effect {
+        let filtering = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.tree.filtering || !open.tree.filter.is_empty());
+        if filtering {
+            let rel = self
+                .open
+                .as_mut()
+                .and_then(|open| open.tree.accept_filter());
+            if let Some(rel) = rel {
+                self.open_path(rel);
+            }
+            return Effect::None;
+        }
         let Some(row) = self.open.as_ref().and_then(|open| open.tree.selected_row()) else {
             return Effect::None;
         };
-        if row.name == ".." {
+        if row.root || row.kind == NodeKind::Dir {
             if let Some(open) = &mut self.open {
-                open.tree.leave();
+                open.tree.toggle_selected();
             }
             return Effect::None;
         }
-        match row.kind {
-            NodeKind::Dir => {
-                if let Some(open) = &mut self.open {
-                    open.tree.enter();
-                }
-            }
-            NodeKind::File | NodeKind::Symlink => {
-                let rel = row.rel.clone();
-                if let Some(open) = &mut self.open {
-                    open.tree.dismiss_filter();
-                }
-                self.open_path(rel);
-            }
+        let rel = row.rel.clone();
+        if let Some(open) = &mut self.open {
+            open.tree.dismiss_filter();
         }
+        self.open_path(rel);
         Effect::None
     }
 
@@ -2632,6 +2699,13 @@ impl Shell {
                 explore: open.explore,
                 tree_split: open.tree_split,
                 preview_split: open.preview_split,
+                tree_expanded: open.tree.expanded_list(),
+                tree_selected: open
+                    .tree
+                    .selected_rel()
+                    .map(|path| path.display().to_string()),
+                tree_top: open.tree.top_rel().map(|path| path.display().to_string()),
+                tree_place: true,
             },
         );
         let _ = session.save(&open.vault.meta_dir);
@@ -2927,23 +3001,36 @@ impl Shell {
         let Some(bounds) = self.hit.tree else {
             return;
         };
+        let previous = self.tree_click.clone();
+        let char_w = (self.char_w / px(1.)).max(1.0);
         let y = (event.position.y - bounds.origin.y) / self.line_h;
+        let x = ((event.position.x - bounds.origin.x) / px(1.) - 4.0) / char_w;
         let index = self.open.as_ref().map(|open| open.tree.scroll).unwrap_or(0)
             + y.floor().max(0.0) as usize;
-        let activate = {
+        let hit = {
             let Some(open) = &mut self.open else {
                 return;
             };
             open.pane_tree = true;
             open.focus_preview = false;
-            if index < open.tree.visible().len() {
+            let rows = open.tree.visible();
+            rows.get(index).map(|row| {
+                let triangle = x < row.prefix.chars().count() as f32;
                 open.tree.selected = index;
-                event.click_count >= 2
-            } else {
-                false
-            }
+                (row.rel.clone(), triangle)
+            })
         };
-        if activate {
+        let Some((rel, triangle)) = hit else {
+            return;
+        };
+        let same = event.click_count >= 2
+            && previous
+                .as_ref()
+                .is_some_and(|(prev, part)| prev == &rel && *part == triangle);
+        self.tree_click = Some((rel, triangle));
+        if triangle && !same && let Some(open) = &mut self.open {
+            open.tree.toggle_at(index);
+        } else if !triangle && same {
             self.activate_tree();
         }
     }
@@ -3093,6 +3180,36 @@ impl Shell {
         self.persist();
     }
 
+    fn collapse_tree(&mut self) {
+        self.leader = Leader::None;
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.tree.collapse_all();
+        open.pane_tree = true;
+        open.focus_preview = false;
+        self.persist();
+    }
+
+    fn reveal_current(&mut self) {
+        self.leader = Leader::None;
+        let narrow = (1..80).contains(&self.body_cols);
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.zen {
+            open.zen = false;
+        }
+        open.tree.reveal_open();
+        open.pane_tree = true;
+        open.focus_preview = false;
+        if narrow {
+            open.focus_mode = false;
+            open.explore = true;
+        }
+        self.persist();
+    }
+
     fn toggle_preview(&mut self) {
         let Some(open) = &mut self.open else {
             return;
@@ -3128,10 +3245,14 @@ impl Shell {
     }
 
     fn focus_after_open(&mut self) {
+        let narrow = (1..80).contains(&self.body_cols);
         let Some(open) = &mut self.open else {
             return;
         };
         open.pane_tree = false;
+        if narrow {
+            open.explore = false;
+        }
         if open.preview_read {
             open.focus_preview = true;
             open.preview_scroll = 0;
@@ -3666,7 +3787,7 @@ impl Shell {
             let Some(row) = self.open.as_ref().and_then(|open| open.tree.selected_row()) else {
                 return Effect::None;
             };
-            if row.name == ".." {
+            if row.root {
                 return Effect::None;
             }
             (
@@ -3690,7 +3811,7 @@ impl Shell {
     fn begin_delete(&mut self) -> Effect {
         let Some(rel) = self.open.as_ref().and_then(|open| {
             let row = open.tree.selected_row()?;
-            if row.name == ".." {
+            if row.root {
                 None
             } else {
                 Some(row.rel.clone())
@@ -3734,6 +3855,11 @@ impl Shell {
                 *rel = next;
             }
         });
+        if let Some(open_rel) = open.tree.open_rel.clone()
+            && let Some(next) = remap_moved_path(&open_rel, from, to)
+        {
+            open.tree.open_rel = Some(next);
+        }
     }
 
     fn trash_rel(&mut self, rel: PathBuf) {
@@ -3879,7 +4005,9 @@ impl Shell {
         if let Some(open) = &mut self.open {
             reload_tree(open);
             open.tree.dismiss_filter();
-            open.tree.reveal(&rel);
+            if is_dir {
+                open.tree.follow(&rel);
+            }
         }
         self.queue_reindex();
         self.refresh_git();
@@ -3915,7 +4043,7 @@ impl Shell {
         if let Some(open) = &mut self.open {
             reload_tree(open);
             open.tree.dismiss_filter();
-            open.tree.reveal(&new_rel);
+            open.tree.follow(&new_rel);
         }
         self.overlay = None;
         self.queue_reindex();
@@ -4055,6 +4183,8 @@ impl Shell {
             PaletteAction::Focus => self.toggle_focus(),
             PaletteAction::Zen => self.toggle_zen(),
             PaletteAction::Explore => self.toggle_explore(),
+            PaletteAction::Collapse => self.collapse_tree(),
+            PaletteAction::Reveal => self.reveal_current(),
             PaletteAction::Later => self.later(),
         }
         Effect::None
@@ -7810,7 +7940,7 @@ fn tree_pane(theme: &GuiTheme, tree: &TreeView, entity: Entity<Shell>) -> gpui::
         .border_r_1()
         .border_color(rgb(theme.border_default))
         .bg(rgb(theme.body_background))
-        .child(pane_title(&tree.title, title_color, theme))
+        .child(tree_header(theme, &tree.title, title_color, entity.clone()))
         .child(tree_rows(theme, tree, entity.clone()))
         .child(pane_bounds(entity.clone(), |shell, bounds| {
             shell.hit.tree_pane = Some(bounds)
@@ -7857,7 +7987,79 @@ fn y_scroll(
         .child(document)
 }
 
+fn tree_header(
+    theme: &GuiTheme,
+    title: &str,
+    title_color: u32,
+    entity: Entity<Shell>,
+) -> gpui::Div {
+    div()
+        .h(px(CHROME))
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(6.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .border_b_1()
+        .border_color(rgb(theme.border_default))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_color(rgb(title_color))
+                .child(title.to_string()),
+        )
+        .child(tree_chip(
+            theme,
+            "Reveal",
+            entity.clone(),
+            Shell::reveal_current,
+        ))
+        .child(tree_chip(theme, "Collapse", entity, Shell::collapse_tree))
+}
+
+fn tree_chip(
+    theme: &GuiTheme,
+    label: &'static str,
+    entity: Entity<Shell>,
+    action: fn(&mut Shell),
+) -> gpui::Div {
+    let hover_bg = theme.selected_background;
+    div()
+        .ml(px(6.))
+        .px(px(4.))
+        .text_color(rgb(theme.text_secondary))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(hover_bg)))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            entity.update(cx, |shell, cx| {
+                cx.stop_propagation();
+                action(shell);
+                cx.notify();
+            });
+        })
+        .child(label)
+}
+
+fn tree_row_body(row: &dd_vault_core::VisibleRow) -> String {
+    if row.hint.is_empty() {
+        row.name.clone()
+    } else {
+        format!("{}  {}", row.name, row.hint)
+    }
+}
+
 fn tree_rows(theme: &GuiTheme, tree: &TreeView, entity: Entity<Shell>) -> gpui::Div {
+    if tree.empty {
+        return div()
+            .flex_1()
+            .min_h(px(0.))
+            .p(px(8.))
+            .text_color(rgb(theme.text_secondary))
+            .child(dd_vault_core::FILTER_EMPTY);
+    }
     let mut document = scroll_document(tree.content_h);
     for (i, row) in tree.rows.iter().enumerate() {
         let top = (tree.origin + i) as f32 * LINE;
@@ -9085,6 +9287,13 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
             preview_visible = flag;
         }
         preview_scroll = usize::from(session.preview_scroll);
+        if session.tree_place {
+            tree.restore_place(
+                &session.tree_expanded,
+                session.tree_selected.as_deref(),
+                session.tree_top.as_deref(),
+            );
+        }
         if let Some(rel) = session.note.clone() {
             let rel_path = PathBuf::from(&rel);
             if let Ok(path) = confined_path(&vault.root, &rel_path)
@@ -9093,7 +9302,11 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
             {
                 opened.restore_view(session.cursor, session.scroll, session.scroll_off);
                 editor = opened;
-                tree.reveal(&rel_path);
+                if session.tree_place {
+                    tree.mark_open(&rel_path);
+                } else {
+                    tree.reveal(&rel_path);
+                }
             }
         }
         pane_tree = match session.pane.as_deref() {

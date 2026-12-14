@@ -1,8 +1,6 @@
-#[allow(unused_imports)] // `cargo test` reaches this through `crate::tree::left_ellipsis`.
-pub use dd_vault_core::left_ellipsis;
-pub use dd_vault_core::{
-    middle_ellipsis, name_column_budget, tree_title_text, TreeState, VisibleRow,
-};
+#[allow(unused_imports)] // tests reach these through `crate::tree`.
+pub use dd_vault_core::{left_ellipsis, name_column_budget};
+pub use dd_vault_core::{middle_ellipsis, tree_title_text, TreeState, VisibleRow};
 
 use std::path::{Path, PathBuf};
 
@@ -21,21 +19,22 @@ impl App {
     }
 
     pub fn tree_activate(&mut self) {
+        if self.tree.filtering || !self.tree.filter.is_empty() {
+            if let Some(rel) = self.tree.accept_filter() {
+                self.open_file(rel);
+            }
+            return;
+        }
         let Some(row) = self.tree.selected_row() else {
             return;
         };
-        if row.name == ".." {
-            self.tree.leave();
+        if row.root || row.kind == CoreKind::Dir {
+            self.tree.toggle_selected();
             return;
         }
-        match row.kind {
-            CoreKind::Dir => self.tree.enter(),
-            CoreKind::File | CoreKind::Symlink => {
-                let rel = row.rel.clone();
-                self.tree.dismiss_filter();
-                self.open_file(rel);
-            }
-        }
+        let rel = row.rel.clone();
+        self.tree.dismiss_filter();
+        self.open_file(rel);
     }
 
     pub fn begin_new_entry(&mut self) {
@@ -55,7 +54,7 @@ impl App {
         let Some(row) = self.tree.selected_row() else {
             return;
         };
-        if row.name == ".." {
+        if row.root {
             return;
         }
         let draft = row
@@ -77,7 +76,7 @@ impl App {
         let Some(row) = self.tree.selected_row() else {
             return;
         };
-        if row.name == ".." {
+        if row.root {
             return;
         }
         let rel = row.rel.clone();
@@ -149,8 +148,9 @@ impl App {
                             self.modal = None;
                             self.reload_tree();
                             self.tree.dismiss_filter();
-                            self.tree.reveal(&rel);
-                            if !is_dir {
+                            if is_dir {
+                                self.tree.follow(&rel);
+                            } else {
                                 self.open_file(rel.clone());
                             }
                             self.refresh_git();
@@ -184,7 +184,7 @@ impl App {
                         self.modal = None;
                         self.reload_tree();
                         self.tree.dismiss_filter();
-                        self.tree.reveal(&new_rel);
+                        self.tree.follow(&new_rel);
                         self.refresh_git();
                         self.push_toast(
                             ToastLevel::Success,

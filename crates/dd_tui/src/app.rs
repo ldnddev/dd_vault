@@ -339,7 +339,8 @@ pub struct App {
     pub tree_area: Rect,
     pub tree_inner: Rect,
     pub editor_area: Rect,
-    pub last_click: Option<(u16, u16, Instant)>,
+    /// Last tree click: path, whether it hit the triangle, and when.
+    pub last_click: Option<(PathBuf, bool, Instant)>,
     pub mouse_drag: Option<MouseDrag>,
     pub editor: Editor,
     pub editor_inner: Rect,
@@ -988,6 +989,11 @@ impl App {
                 *rel = next;
             }
         });
+        if let Some(open_rel) = self.tree.open_rel.clone() {
+            if let Some(next) = dd_vault_core::remap_moved_path(&open_rel, from, to) {
+                self.tree.open_rel = Some(next);
+            }
+        }
     }
 
     fn disk_conflicts(&self, root: &Path, rel: &Path) -> bool {
@@ -1655,6 +1661,34 @@ impl App {
         self.save_session();
     }
 
+    pub fn leave_tree(&mut self) {
+        self.pane = Pane::Editor;
+        if (1..80).contains(&self.body_width) {
+            self.explore = false;
+        }
+    }
+
+    pub fn reveal_current_note(&mut self) {
+        self.leader = Leader::None;
+        if self.zen {
+            self.zen = false;
+        }
+        self.tree.reveal_open();
+        self.pane = Pane::Tree;
+        if (1..80).contains(&self.body_width) {
+            self.focus = false;
+            self.explore = true;
+        }
+        self.save_session();
+    }
+
+    pub fn collapse_tree(&mut self) {
+        self.leader = Leader::None;
+        self.tree.collapse_all();
+        self.pane = Pane::Tree;
+        self.save_session();
+    }
+
     pub fn vault_header_label(&self) -> String {
         self.vault
             .as_ref()
@@ -1664,11 +1698,7 @@ impl App {
 
     pub fn footer_hint(&self, width: u16) -> String {
         if self.tree.filtering {
-            return if width < 80 {
-                "Esc:Clear  Enter:Keep  type".to_string()
-            } else {
-                "/: filter   Esc: clear   Enter: keep   type to filter".to_string()
-            };
+            return "↑↓ Move   Enter Open   Esc Back".to_string();
         }
         if matches!(self.modal, Some(Modal::VaultPicker { .. })) {
             let (f1, quit) = if width < 80 {

@@ -7,7 +7,7 @@ use ratatui::Frame;
 use crate::app::{App, Modal, Pane, PreviewCache, PromptKind, TextLine};
 use crate::help::build_help_text;
 use crate::toasts::render_toasts;
-use crate::tree::{middle_ellipsis, name_column_budget, tree_title_text, VisibleRow};
+use crate::tree::{middle_ellipsis, tree_title_text, VisibleRow};
 use dd_vault_core::NodeKind;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -348,11 +348,11 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn paint_tree_pane(frame: &mut Frame, app: &mut App, tree_border: ratatui::style::Color) {
     let rows = app.tree.visible();
-    let count = rows.iter().filter(|row| row.name != "..").count();
+    let count = rows.iter().filter(|row| !row.root).count();
     let inner_w = app.tree_area.width.saturating_sub(2);
     let inner_h = app.tree_area.height.saturating_sub(2);
-    let name_cols = name_column_budget(inner_w, inner_h, rows.len());
-    let tree_title = tree_title(app, count, &rows, name_cols, inner_w as usize);
+    let label_cols = tree_label_cols(inner_w, inner_h, rows.len());
+    let tree_title = tree_title(app, count, &rows, label_cols, inner_w as usize);
     let tree_block = Block::default()
         .title(tree_title)
         .borders(Borders::ALL)
@@ -375,7 +375,7 @@ fn paint_tree_pane(frame: &mut Frame, app: &mut App, tree_border: ratatui::style
             .collect();
         frame.render_widget(Paragraph::new(lines), inner);
     } else {
-        render_tree_rows(frame, app, inner, &rows, name_cols);
+        render_tree_rows(frame, app, inner, &rows, label_cols);
         if rows.len() > height && height > 0 {
             paint_scrollbar(
                 frame,
@@ -1771,30 +1771,48 @@ fn empty_vault_hint(inner_width: u16) -> Vec<&'static str> {
     }
 }
 
+fn tree_label_cols(inner_w: u16, inner_h: u16, rows: usize) -> usize {
+    let scroll = if inner_h > 0 && rows > inner_h as usize {
+        1
+    } else {
+        0
+    };
+    inner_w.saturating_sub(scroll) as usize
+}
+
+fn row_body(row: &VisibleRow) -> String {
+    if row.hint.is_empty() {
+        row.name.clone()
+    } else {
+        format!("{}  {}", row.name, row.hint)
+    }
+}
+
 fn tree_title(
     app: &App,
     count: usize,
     rows: &[VisibleRow],
-    name_cols: usize,
+    label_cols: usize,
     width: usize,
 ) -> String {
     let Some(vault) = app.vault.as_ref() else {
         return tree_title_text("vault", "", None, None, width);
     };
-    let label = if app.tree.cwd.as_os_str().is_empty() {
-        vault.name.clone()
-    } else {
-        format!("/{}", app.tree.cwd.display())
-    };
     let clipped = rows.get(app.tree.selected).and_then(|row| {
-        if row.name == ".." || row.name.chars().count() <= name_cols {
-            None
+        let room = label_cols.saturating_sub(row.prefix.chars().count());
+        if row_body(row).chars().count() > room {
+            let shown = row.rel.display().to_string();
+            if shown.is_empty() {
+                None
+            } else {
+                Some(shown)
+            }
         } else {
-            Some(row.rel.display().to_string())
+            None
         }
     });
     tree_title_text(
-        &label,
+        &vault.name,
         &app.tree.filter,
         clipped.as_deref(),
         Some(count),
@@ -1807,13 +1825,25 @@ fn render_tree_rows(
     app: &App,
     inner: Rect,
     rows: &[VisibleRow],
-    name_cols: usize,
+    label_cols: usize,
 ) {
+    if rows.is_empty() && !app.tree.filter.is_empty() {
+        frame.render_widget(
+            Paragraph::new(dd_vault_core::FILTER_EMPTY).style(
+                Style::default()
+                    .fg(app.theme.text_secondary)
+                    .bg(app.theme.body_background),
+            ),
+            inner,
+        );
+        return;
+    }
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let name = middle_ellipsis(&row.name, name_cols);
+            let room = label_cols.saturating_sub(row.prefix.chars().count()).max(1);
+            let name = middle_ellipsis(&row_body(row), room);
             let selected = i == app.tree.selected && app.pane == Pane::Tree;
             if selected {
                 Line::from(Span::styled(
@@ -1828,11 +1858,13 @@ fn render_tree_rows(
                     NodeKind::File => app.theme.files,
                     NodeKind::Symlink => app.theme.links,
                 };
+                let prefix_color = if row.marker.is_some() {
+                    app.theme.info
+                } else {
+                    app.theme.text_secondary
+                };
                 Line::from(vec![
-                    Span::styled(
-                        row.prefix.clone(),
-                        Style::default().fg(app.theme.text_secondary),
-                    ),
+                    Span::styled(row.prefix.clone(), Style::default().fg(prefix_color)),
                     Span::styled(name, Style::default().fg(color)),
                 ])
             }

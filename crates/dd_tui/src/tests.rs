@@ -701,15 +701,14 @@ fn hex_click_places_the_caret() {
 fn tree_opens_at_vault_root() {
     let (_dir, app) = vault_app();
     let names: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
-    assert!(app.tree.cwd.as_os_str().is_empty());
+    assert!(names.iter().any(|n| n == "notes"), "{names:?}");
     assert!(names.iter().any(|n| n == "notes/"), "{names:?}");
     assert!(names.iter().any(|n| n == "assets/"), "{names:?}");
-    assert!(
-        !names
-            .iter()
-            .any(|n| n == "hello.md" || n == "daily/" || n == "projects/" || n == ".."),
-        "the root lists only the top folder: {names:?}"
-    );
+    assert!(names.iter().any(|n| n == "hello.md"), "{names:?}");
+    assert!(names.iter().any(|n| n == "daily/"), "{names:?}");
+    assert!(!names.iter().any(|n| n == ".."), "{names:?}");
+    assert!(app.tree.expanded.contains(std::path::Path::new("notes")));
+    assert!(!app.tree.expanded.contains(std::path::Path::new("assets")));
 }
 
 #[test]
@@ -722,21 +721,21 @@ fn tree_reload_stays_in_the_open_folder() {
         .position(|r| r.name == "notes/")
         .expect("notes");
     app.tree.selected = notes;
-    app.tree.enter();
     let root = dir.path().join("notes");
     std::fs::create_dir_all(root.join("notes/archive/old")).unwrap();
     std::fs::write(root.join("notes/archive/old/x.md"), "x\n").unwrap();
     app.reload_tree();
     let names: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
-    assert_eq!(app.tree.cwd, std::path::PathBuf::from("notes"));
+    assert!(app.tree.expanded.contains(std::path::Path::new("notes")));
     assert!(names.iter().any(|n| n == "hello.md"), "{names:?}");
+    assert!(names.iter().any(|n| n == "assets/"), "{names:?}");
     assert!(
         names.iter().any(|n| n == "archive/"),
         "a new sibling appears in the open folder: {names:?}"
     );
     assert!(
         !names.iter().any(|n| n == "old/" || n == "x.md"),
-        "children of the new folder stay out of this listing: {names:?}"
+        "children of the new folder stay collapsed: {names:?}"
     );
 }
 
@@ -750,8 +749,6 @@ fn tree_jk_and_enter_opens_file() {
         .position(|r| r.name == "notes/")
         .expect("notes");
     app.tree.selected = notes;
-    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.tree.cwd, std::path::PathBuf::from("notes"));
     let hello = app
         .tree
         .visible()
@@ -775,23 +772,24 @@ fn tree_hl_enters_and_leaves() {
         .expect("notes");
     app.tree.selected = notes;
     send_key(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
-    assert!(app.tree.cwd.as_os_str().is_empty());
+    let visible: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
+    assert!(!visible.iter().any(|n| n == "hello.md"), "{visible:?}");
+    assert!(visible.iter().any(|n| n == "assets/"), "{visible:?}");
     send_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
     let visible: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
-    assert_eq!(app.tree.cwd, std::path::PathBuf::from("notes"));
-    assert!(visible.iter().any(|n| n == ".."), "{visible:?}");
-    assert!(visible.iter().any(|n| n == "daily/"), "{visible:?}");
     assert!(visible.iter().any(|n| n == "hello.md"), "{visible:?}");
-    assert!(!visible.iter().any(|n| n == "assets/"), "{visible:?}");
+    assert!(visible.iter().any(|n| n == "assets/"), "{visible:?}");
+    assert!(!visible.iter().any(|n| n == ".."), "{visible:?}");
+    send_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+    assert_ne!(
+        app.tree.selected_rel(),
+        Some(std::path::PathBuf::from("notes"))
+    );
     send_key(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
-    let visible: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
-    assert!(app.tree.cwd.as_os_str().is_empty());
     assert_eq!(
         app.tree.selected_rel(),
         Some(std::path::PathBuf::from("notes"))
     );
-    assert!(visible.iter().any(|n| n == "notes/"), "{visible:?}");
-    assert!(!visible.iter().any(|n| n == "hello.md"), "{visible:?}");
 }
 
 #[test]
@@ -804,7 +802,6 @@ fn tree_new_file_and_delete() {
         .position(|r| r.name == "notes/")
         .expect("notes");
     app.tree.selected = notes;
-    send_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
     send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Prompt { .. })));
     for c in ['s', 'p', 'a', 'r', 'k'] {
@@ -849,8 +846,10 @@ fn tree_filter_narrows_rows() {
     for c in ['h', 'e', 'l', 'l', 'o'] {
         send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
     }
-    let names: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
-    assert!(names.iter().any(|n| n == "notes/hello.md"), "{names:?}");
+    let rows = app.tree.visible();
+    let names: Vec<_> = rows.iter().map(|r| r.name.clone()).collect();
+    assert!(names.iter().any(|n| n == "hello.md"), "{names:?}");
+    assert!(rows.iter().any(|r| r.hint == "notes/"), "{names:?}");
     assert!(!names.iter().any(|n| n.contains("assets")), "{names:?}");
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(!app.tree.filtering);
@@ -861,6 +860,41 @@ fn tree_filter_narrows_rows() {
     );
     let names: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
     assert!(names.iter().any(|n| n == "assets/"), "{names:?}");
+    assert!(names.iter().any(|n| n == "hello.md"), "{names:?}");
+}
+
+#[test]
+fn tree_filter_arrows_move_the_row_and_enter_opens_it() {
+    let (_dir, mut app) = vault_app();
+    send_key(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    for c in ['n', 'o', 't', 'e', 's'] {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    assert_eq!(app.tree.filter_cursor, 5);
+    let before = app.tree.selected;
+    send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.tree.filter_cursor, 5);
+    assert!(app.tree.selected > before);
+    send_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    let hello = app
+        .tree
+        .visible()
+        .iter()
+        .position(|row| row.name == "hello.md")
+        .expect("hello");
+    app.tree.selected = hello;
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/hello.md"));
+    assert_eq!(app.pane, Pane::Editor);
+    assert!(app.tree.filter.is_empty());
+    let names: Vec<_> = app
+        .tree
+        .visible()
+        .iter()
+        .map(|row| row.name.clone())
+        .collect();
+    assert!(names.iter().any(|name| name == "assets/"), "{names:?}");
+    assert!(names.iter().any(|name| name == "hello.md"), "{names:?}");
 }
 
 #[test]
@@ -2866,31 +2900,40 @@ fn session_restores_note_caret_and_zen() {
     assert_eq!(app2.editor.cursor(), 3);
     assert!(app2.zen);
     assert_eq!(app2.pane, Pane::Editor);
-    assert_eq!(
-        app2.tree.cwd,
-        std::path::PathBuf::from("notes"),
-        "session restore opens the note's folder"
-    );
-    assert!(app2.tree.visible().iter().any(|r| r.name == "hello.md"));
-    assert!(!app2.tree.visible().iter().any(|r| r.name == "assets/"));
+    assert!(app2.tree.expanded.contains(std::path::Path::new("notes")));
+    assert!(app2
+        .tree
+        .visible()
+        .iter()
+        .any(|r| r.name == "hello.md" && r.marker == Some('●')));
+    assert!(app2.tree.visible().iter().any(|r| r.name == "assets/"));
 }
 
 #[test]
 fn reveal_opens_the_parent_folder() {
     let (dir, mut app) = vault_app();
     app.open_file(std::path::PathBuf::from("notes/hello.md"));
-    assert_eq!(app.tree.cwd, std::path::PathBuf::from("notes"));
     assert_eq!(
         app.tree.selected_rel(),
         Some(std::path::PathBuf::from("notes/hello.md"))
     );
+    assert!(app.tree.visible().iter().any(|r| r.name == "assets/"));
     let daily = dir.path().join("notes/notes/daily");
     std::fs::write(daily.join("x.md"), "# x\n").unwrap();
     app.reload_tree();
     app.open_file(std::path::PathBuf::from("notes/daily/x.md"));
-    assert_eq!(app.tree.cwd, std::path::PathBuf::from("notes/daily"));
-    assert!(app.tree.visible().iter().any(|r| r.name == "x.md"));
-    assert!(!app.tree.visible().iter().any(|r| r.name == "hello.md"));
+    let names: Vec<_> = app.tree.visible().iter().map(|r| r.name.clone()).collect();
+    assert!(names.iter().any(|n| n == "x.md"), "{names:?}");
+    assert!(names.iter().any(|n| n == "hello.md"), "{names:?}");
+    assert!(names.iter().any(|n| n == "assets/"), "{names:?}");
+    assert_eq!(
+        app.tree.selected_rel(),
+        Some(std::path::PathBuf::from("notes/daily/x.md"))
+    );
+    assert!(app
+        .tree
+        .expanded
+        .contains(std::path::Path::new("notes/daily")));
 }
 
 #[test]
@@ -2899,14 +2942,6 @@ fn tree_long_name_keeps_start_and_extension() {
     let long = "2026-10-31-client-workshop-notes.md";
     std::fs::write(dir.path().join("notes/notes").join(long), "# x\n").unwrap();
     app.reload_tree();
-    let notes = app
-        .tree
-        .visible()
-        .iter()
-        .position(|r| r.name == "notes/")
-        .expect("notes");
-    app.tree.selected = notes;
-    app.tree.enter();
     let idx = app
         .tree
         .visible()
@@ -2916,17 +2951,8 @@ fn tree_long_name_keeps_start_and_extension() {
     app.tree.selected = idx;
     app.tree_split = 18;
     let text = buffer_text(&mut app, 100, 24);
-    let budget = crate::tree::name_column_budget(
-        app.tree_inner.width,
-        app.tree_inner.height,
-        app.tree.visible().len(),
-    );
-    let shown = crate::tree::middle_ellipsis(long, budget);
-    assert!(
-        shown.starts_with("2026-") && shown.ends_with("notes.md") && shown.contains('…'),
-        "{shown} budget {budget}"
-    );
-    assert!(text.contains(&shown), "{text}");
+    assert!(text.contains('…'), "{text}");
+    assert!(text.contains("notes.md"), "{text}");
     assert!(!text.contains(long), "{text}");
 }
 
@@ -3188,7 +3214,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("29 of 29"), "{palette}");
+    assert!(palette.contains("31 of 31"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

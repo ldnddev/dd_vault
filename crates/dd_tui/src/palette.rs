@@ -126,6 +126,16 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "<Space>e",
     },
     PaletteItem {
+        id: "collapse",
+        label: "Collapse all folders",
+        keys: "",
+    },
+    PaletteItem {
+        id: "reveal",
+        label: "Reveal current note",
+        keys: "",
+    },
+    PaletteItem {
         id: "new",
         label: "New file in tree",
         keys: "a",
@@ -245,6 +255,8 @@ impl App {
             "focus" => self.toggle_focus(),
             "zen" => self.toggle_zen(),
             "explore" => self.toggle_explore(),
+            "collapse" => self.collapse_tree(),
+            "reveal" => self.reveal_current_note(),
             "new" => self.begin_new_entry(),
             "git-status" => self.handle_git(GitOp::Status),
             "git-commit" => self.handle_git(GitOp::Commit),

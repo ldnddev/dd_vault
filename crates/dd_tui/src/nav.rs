@@ -89,6 +89,9 @@ impl App {
             jump_to_heading(&mut self.editor, heading);
         }
         self.pane = Pane::Editor;
+        if (1..80).contains(&self.body_width) {
+            self.explore = false;
+        }
     }
 
     pub fn follow_link(&mut self, from_gf: bool) {
@@ -439,6 +442,13 @@ impl App {
             focus: self.focus,
             explore: self.explore,
             pane: Some(pane.into()),
+            tree_expanded: self.tree.expanded_list(),
+            tree_selected: self
+                .tree
+                .selected_rel()
+                .map(|path| path.display().to_string()),
+            tree_top: self.tree.top_rel().map(|path| path.display().to_string()),
+            tree_place: true,
         };
         let _ = session.save(&vault.meta_dir);
     }
@@ -462,6 +472,13 @@ impl App {
         self.zen = session.zen;
         self.focus = session.focus;
         self.explore = session.explore;
+        if session.tree_place {
+            self.tree.restore_place(
+                &session.tree_expanded,
+                session.tree_selected.as_deref(),
+                session.tree_top.as_deref(),
+            );
+        }
         if let Some(rel) = session.note {
             let rel_path = PathBuf::from(&rel);
             let inside = dd_vault_core::confined_path(&vault.root, &rel_path)
@@ -471,7 +488,11 @@ impl App {
                 self.load_note(rel_path);
                 self.editor
                     .restore_view(session.cursor, session.scroll, session.scroll_off);
-                self.tree.reveal(Path::new(&rel));
+                if session.tree_place {
+                    self.tree.mark_open(Path::new(&rel));
+                } else {
+                    self.tree.reveal(Path::new(&rel));
+                }
             }
         }
         self.pane = match session.pane.as_deref() {

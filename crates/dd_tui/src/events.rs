@@ -71,7 +71,7 @@ struct ViewTick {
     tree_filter: usize,
     filter_cursor: usize,
     tree_filtering: bool,
-    tree_cwd: String,
+    tree_shape: String,
     preview_scroll: u16,
     preview_visible: bool,
     preview_read: bool,
@@ -169,7 +169,7 @@ impl ViewTick {
             tree_filter: app.tree.filter.len(),
             filter_cursor: app.tree.filter_cursor,
             tree_filtering: app.tree.filtering,
-            tree_cwd: app.tree.cwd.display().to_string(),
+            tree_shape: app.tree.shape_key(),
             preview_scroll: app.preview_scroll,
             preview_visible: app.preview_visible,
             preview_read: app.preview_read,
@@ -913,8 +913,12 @@ fn map_edit_key(k: KeyEvent) -> Option<EditKey> {
 fn handle_filter_key(app: &mut App, k: KeyEvent) -> Result<()> {
     match k.code {
         KeyCode::Esc => app.tree.cancel_filter(),
+        KeyCode::Up => app.tree.move_by(-1),
+        KeyCode::Down => app.tree.move_by(1),
         KeyCode::Enter => {
-            app.tree.filtering = false;
+            if let Some(rel) = app.tree.accept_filter() {
+                app.open_file(rel);
+            }
         }
         _ => {
             let edited = apply_line(&mut app.tree.filter, &mut app.tree.filter_cursor, k, true);
@@ -990,16 +994,18 @@ fn handle_preview_read_key(app: &mut App, k: KeyEvent) {
 }
 
 fn handle_tree_key(app: &mut App, k: KeyEvent) {
+    let page = (app.tree_inner.height as i32).max(1);
     match k.code {
         KeyCode::Down | KeyCode::Char('j') => app.tree.move_by(1),
         KeyCode::Up | KeyCode::Char('k') => app.tree.move_by(-1),
-        KeyCode::PageDown => app.tree.move_by(10),
-        KeyCode::PageUp => app.tree.move_by(-10),
+        KeyCode::PageDown => app.tree.move_by(page),
+        KeyCode::PageUp => app.tree.move_by(-page),
         KeyCode::Home | KeyCode::Char('g') => app.tree.jump_home(),
         KeyCode::End | KeyCode::Char('G') => app.tree.jump_end(),
         KeyCode::Char('h') | KeyCode::Left => app.tree.leave(),
         KeyCode::Char('l') | KeyCode::Right => app.tree.enter(),
         KeyCode::Enter => app.tree_activate(),
+        KeyCode::Esc => app.leave_tree(),
         KeyCode::Char('/') => app.tree.begin_filter(),
         KeyCode::Char('a') => app.begin_new_entry(),
         KeyCode::Char('r') => app.begin_rename(),
@@ -1052,11 +1058,9 @@ fn handle_mouse(app: &mut App, m: MouseEvent) -> Result<()> {
             }
         }
         MouseEventKind::ScrollUp if contains(app.tree_area, m.column, m.row) => {
-            app.pane = Pane::Tree;
             app.tree.scroll = app.tree.scroll.saturating_sub(3);
         }
         MouseEventKind::ScrollDown if contains(app.tree_area, m.column, m.row) => {
-            app.pane = Pane::Tree;
             let visible = app.tree_inner.height as usize;
             let max = app.tree.visible().len().saturating_sub(visible.max(1));
             app.tree.scroll = (app.tree.scroll + 3).min(max);
@@ -1066,18 +1070,24 @@ fn handle_mouse(app: &mut App, m: MouseEvent) -> Result<()> {
             if contains(app.tree_inner, m.column, m.row) {
                 let idx = app.tree.scroll + (m.row.saturating_sub(app.tree_inner.y)) as usize;
                 let rows = app.tree.visible();
-                if idx < rows.len() {
-                    app.tree.selected = idx;
+                if let Some(row) = rows.get(idx) {
+                    let prefix = row.prefix.chars().count() as u16;
+                    let local_x = m.column.saturating_sub(app.tree_inner.x);
+                    let triangle = local_x < prefix;
+                    let rel = row.rel.clone();
                     let now = Instant::now();
-                    if let Some((px, py, t0)) = app.last_click {
-                        if px == m.column
-                            && py == m.row
-                            && now.duration_since(t0).as_millis() < DOUBLE_CLICK_MS
-                        {
-                            app.tree_activate();
-                        }
+                    let same = app.last_click.as_ref().is_some_and(|(prev, part, at)| {
+                        prev == &rel
+                            && *part == triangle
+                            && now.duration_since(*at).as_millis() < DOUBLE_CLICK_MS
+                    });
+                    app.tree.selected = idx;
+                    app.last_click = Some((rel, triangle, now));
+                    if triangle && !same {
+                        app.tree.toggle_at(idx);
+                    } else if !triangle && same {
+                        app.tree_activate();
                     }
-                    app.last_click = Some((m.column, m.row, now));
                 }
             }
         }

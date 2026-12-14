@@ -156,11 +156,7 @@ pub enum FooterKind<'a> {
 
 pub fn footer_line(cols: u16, kind: FooterKind<'_>) -> String {
     if matches!(kind, FooterKind::Filter) {
-        return if cols < 80 {
-            "Esc:Clear  Enter:Keep  type".to_string()
-        } else {
-            "/: filter   Esc: clear   Enter: keep   type to filter".to_string()
-        };
+        return "↑↓ Move   Enter Open   Esc Back".to_string();
     }
     if matches!(kind, FooterKind::Help) {
         return if cols < 80 {
@@ -351,15 +347,16 @@ pub fn help_lines() -> Vec<String> {
         &mut lines,
         "Vault tree",
         &[
-            ("j/k or arrows", "Move selection"),
-            ("l / Right", "Enter the selected folder"),
-            ("h / Left / ..", "Parent folder"),
-            ("Enter", "Open a file, or enter a folder"),
+            ("j/k or arrows", "Move one row"),
+            ("l / Right", "Expand a folder, or select its first child"),
+            ("h / Left", "Collapse a folder, or select its parent"),
+            ("Enter", "Open a file, or expand a folder"),
             ("g / G", "First / last row"),
-            ("/", "Filter names across the vault"),
-            ("a", "New file (name/ creates a folder)"),
-            ("r", "Rename"),
-            ("d", "Delete (confirm)"),
+            ("/", "Filter names and paths. Esc restores the tree"),
+            ("a", "New file in the selected folder, or beside a file"),
+            ("r", "Rename the selected path"),
+            ("d", "Delete the selected path (confirm)"),
+            ("Esc", "Leave the tree"),
         ],
     );
     add_section(

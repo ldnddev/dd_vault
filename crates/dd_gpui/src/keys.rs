@@ -22,6 +22,7 @@ pub enum GlobalKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeKey {
     Move(i32),
+    Page(i32),
     Home,
     End,
     Leave,
@@ -37,7 +38,8 @@ pub enum TreeKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterKey {
     Cancel,
-    Stop,
+    Open,
+    Move(i32),
     Backspace,
     Delete,
     Left,
@@ -107,8 +109,8 @@ pub fn tree_key(press: KeyPress<'_>) -> TreeKey {
     match press.key {
         "down" | "j" => TreeKey::Move(1),
         "up" | "k" => TreeKey::Move(-1),
-        "pagedown" | "page_down" => TreeKey::Move(10),
-        "pageup" | "page_up" => TreeKey::Move(-10),
+        "pagedown" | "page_down" => TreeKey::Page(1),
+        "pageup" | "page_up" => TreeKey::Page(-1),
         "home" | "g" => TreeKey::Home,
         "end" | "G" => TreeKey::End,
         "left" | "h" => TreeKey::Leave,
@@ -140,13 +142,15 @@ pub fn filter_key(press: KeyPress<'_>) -> FilterKey {
     }
     match press.key {
         "escape" => FilterKey::Cancel,
-        "enter" | "return" => FilterKey::Stop,
+        "enter" | "return" => FilterKey::Open,
         "backspace" => FilterKey::Backspace,
         "delete" | "del" => FilterKey::Delete,
         "left" => FilterKey::Left,
         "right" => FilterKey::Right,
-        "home" | "up" => FilterKey::Home,
-        "end" | "down" => FilterKey::End,
+        "up" => FilterKey::Move(-1),
+        "down" => FilterKey::Move(1),
+        "home" => FilterKey::Home,
+        "end" => FilterKey::End,
         "space" => FilterKey::Type(' '),
         _ => match one_char(press.key_char.unwrap_or(press.key)) {
             Some(ch) if !ch.is_control() => FilterKey::Type(ch),
@@ -307,7 +311,7 @@ mod tests {
         );
         assert_eq!(picker_key(press("c", Some("c"), true)), PickerKey::Ignore);
         assert_eq!(filter_key(press("escape", None, false)), FilterKey::Cancel);
-        assert_eq!(filter_key(press("enter", None, false)), FilterKey::Stop);
+        assert_eq!(filter_key(press("enter", None, false)), FilterKey::Open);
         assert_eq!(
             filter_key(press("n", Some("n"), false)),
             FilterKey::Type('n')
@@ -317,7 +321,8 @@ mod tests {
             FilterKey::Backspace
         );
         assert_eq!(filter_key(press("left", None, false)), FilterKey::Left);
-        assert_eq!(filter_key(press("up", None, false)), FilterKey::Home);
+        assert_eq!(filter_key(press("up", None, false)), FilterKey::Move(-1));
+        assert_eq!(filter_key(press("down", None, false)), FilterKey::Move(1));
         assert_eq!(
             filter_key(press("j", Some("j"), false)),
             FilterKey::Type('j')
