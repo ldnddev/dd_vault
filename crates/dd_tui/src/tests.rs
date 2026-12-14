@@ -824,7 +824,7 @@ fn tree_new_file_and_delete() {
         .expect("spark");
     app.tree.selected = idx;
     send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
-    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
     assert!(!root.join("notes/spark.md").exists());
     assert!(app.editor.rel.is_none());
 }
@@ -1377,7 +1377,10 @@ fn reselecting_the_open_vault_keeps_the_draft() {
     assert!(app.editor.dirty);
     assert_eq!(app.editor.text(), draft);
     assert_eq!(app.editor.cursor(), cursor);
-    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+    assert_eq!(
+        app.vault.as_ref().map(|vault| vault.name.as_str()),
+        Some("notes")
+    );
 }
 
 #[test]
@@ -1415,7 +1418,10 @@ fn switching_or_quitting_asks_before_dropping_a_draft() {
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.modal.is_none());
     assert_eq!(app.editor.text(), draft);
-    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+    assert_eq!(
+        app.vault.as_ref().map(|vault| vault.name.as_str()),
+        Some("notes")
+    );
     send_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
     assert!(!app.should_quit);
     send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
@@ -1443,9 +1449,16 @@ fn forgetting_an_unrelated_vault_leaves_the_editor() {
     send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert!(app.editor.dirty);
     assert!(app.editor.text().contains('Q'));
-    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+    assert_eq!(
+        app.vault.as_ref().map(|vault| vault.name.as_str()),
+        Some("notes")
+    );
     assert!(second.root.is_dir());
-    assert!(app.registry.vaults.iter().all(|entry| entry.name != "other"));
+    assert!(app
+        .registry
+        .vaults
+        .iter()
+        .all(|entry| entry.name != "other"));
 }
 
 #[test]
@@ -1495,7 +1508,10 @@ fn short_terminal_hides_preview_without_panic() {
     assert_eq!(app.preview_area.height, 0);
     assert_eq!(app.preview_split, 9);
     let _ = buffer_text(&mut app, 80, 24);
-    assert!(app.preview_area.height > 0, "preview returns when the terminal grows");
+    assert!(
+        app.preview_area.height > 0,
+        "preview returns when the terminal grows"
+    );
     assert_eq!(app.editor.text(), draft);
 }
 
@@ -1606,9 +1622,19 @@ fn a_delayed_ai_reply_stays_with_the_original_note() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     app.poll_ai();
-    assert!(!app.editor.text().contains("UNIQUEAIOUT"), "{}", app.editor.text());
+    assert!(
+        !app.editor.text().contains("UNIQUEAIOUT"),
+        "{}",
+        app.editor.text()
+    );
     assert_eq!(app.editor.rel.as_deref(), Some("notes/two.md"));
-    assert!(matches!(app.modal, Some(Modal::Confirm { kind: ConfirmKind::AiReview, .. })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::AiReview,
+            ..
+        })
+    ));
     let shown = buffer_text(&mut app, 100, 24);
     assert!(shown.contains("open original"), "{shown}");
     send_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
@@ -1617,6 +1643,210 @@ fn a_delayed_ai_reply_stays_with_the_original_note() {
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.ai.held.is_none());
     assert!(app.modal.is_none());
+}
+
+#[test]
+fn a_failed_save_keeps_the_file_and_offers_retry() {
+    let (dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Z'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    dd_vault_core::fail_next_replace();
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::SaveFailed { .. },
+            ..
+        })
+    ));
+    let abs = dir.path().join("notes/notes/hello.md");
+    assert_eq!(std::fs::read_to_string(&abs).unwrap(), "# hi\n");
+    assert!(app.editor.dirty);
+    assert!(app.editor.text().contains('Z'));
+    let shown = buffer_text(&mut app, 80, 24);
+    assert!(shown.contains("retry"), "{shown}");
+    assert!(shown.contains("save a copy"), "{shown}");
+    send_key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(!app.editor.dirty);
+    assert!(std::fs::read_to_string(&abs).unwrap().contains('Z'));
+}
+
+#[test]
+fn discard_does_not_clear_a_note_when_the_destination_is_missing() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.navigate(crate::app::NavigateTo::file(std::path::PathBuf::from(
+        "notes/missing.md",
+    )));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::Discard { .. },
+            ..
+        })
+    ));
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/hello.md"));
+    assert!(app.editor.dirty);
+    assert!(app.editor.text().contains('Q'));
+    send_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.should_quit);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::Leave { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn delete_moves_a_folder_to_trash_and_ignores_enter() {
+    let (dir, mut app) = vault_app();
+    let root = dir.path().join("notes");
+    std::fs::create_dir_all(root.join("notes/projects")).unwrap();
+    std::fs::write(root.join("notes/projects/Plan.md"), "# plan\n").unwrap();
+    app.reload_tree();
+    app.load_note(std::path::PathBuf::from("notes/projects/Plan.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let notes = app
+        .tree
+        .visible()
+        .iter()
+        .position(|row| row.name == "notes/")
+        .expect("notes");
+    app.tree.selected = notes;
+    app.tree.enter();
+    let folder = app
+        .tree
+        .visible()
+        .iter()
+        .position(|row| row.name == "projects/")
+        .expect("projects");
+    app.tree.selected = folder;
+    app.pane = Pane::Tree;
+    send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    let shown = buffer_text(&mut app, 80, 24);
+    assert!(shown.contains("trash"), "{shown}");
+    assert!(shown.contains("1 item"), "{shown}");
+    assert!(shown.contains("Unsaved"), "{shown}");
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(root.join("notes/projects/Plan.md").is_file());
+    send_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    assert!(!root.join("notes/projects").exists());
+    assert!(app.editor.rel.is_none());
+    let meta = app.vault.as_ref().unwrap().meta_dir.clone();
+    let trashed = meta.join("trash");
+    assert!(trashed.is_dir());
+    let bucket = std::fs::read_dir(&trashed)
+        .unwrap()
+        .flatten()
+        .next()
+        .expect("bucket")
+        .path();
+    let report = dd_vault_core::restore_trash(&root, &bucket).unwrap();
+    assert!(report.restored >= 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes/projects/Plan.md")).unwrap(),
+        "# plan\n"
+    );
+}
+
+#[test]
+fn renaming_a_parent_keeps_the_open_note() {
+    let (dir, mut app) = vault_app();
+    let root = dir.path().join("notes");
+    std::fs::create_dir_all(root.join("notes/projects")).unwrap();
+    std::fs::write(root.join("notes/projects/Plan.md"), "# plan\n").unwrap();
+    app.reload_tree();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    app.navigate(crate::app::NavigateTo::file(std::path::PathBuf::from(
+        "notes/projects/Plan.md",
+    )));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.modal = Some(Modal::Prompt {
+        kind: PromptKind::Rename {
+            rel: std::path::PathBuf::from("notes/projects"),
+        },
+        draft: "work".into(),
+        cursor: 4,
+    });
+    app.submit_prompt();
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/work/Plan.md"));
+    assert!(app.editor.dirty);
+    assert!(app.editor.text().contains('Q'));
+    let session =
+        dd_vault_core::Session::load(&app.vault.as_ref().unwrap().meta_dir).expect("session");
+    assert_eq!(session.note.as_deref(), Some("notes/work/Plan.md"));
+    assert_eq!(
+        app.jumps.peek_back().map(|jump| jump.rel.clone()),
+        Some(std::path::PathBuf::from("notes/hello.md"))
+    );
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(std::fs::read_to_string(root.join("notes/work/Plan.md"))
+        .unwrap()
+        .contains('Q'));
+    assert!(!root.join("notes/projects").exists());
+    send_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/work/Plan.md"));
+}
+
+#[test]
+fn a_dialog_keeps_its_actions_visible_over_settings() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let draft = app.editor.text();
+    send_key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    assert!(app.show_theme);
+    send_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::Leave { .. },
+            ..
+        })
+    ));
+    assert!(app.show_theme);
+    let shown = buffer_text(&mut app, 80, 24);
+    assert!(shown.contains("save and continue"), "{shown}");
+    assert!(shown.contains("Esc cancel"), "{shown}");
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(app.show_theme);
+    assert_eq!(app.editor.text(), draft);
+    assert!(app.editor.dirty);
+    let mut long = String::from("Consent for notes/a.md\n");
+    for n in 0..30 {
+        long.push_str(&format!(
+            "linked note {n} with a long path notes/folder/item-{n}.md\n"
+        ));
+    }
+    app.modal = Some(Modal::Confirm {
+        kind: ConfirmKind::AiSend,
+        message: long,
+    });
+    let shown = buffer_text(&mut app, 80, 16);
+    assert!(shown.contains("Consent for notes/a.md"), "{shown}");
+    assert!(shown.contains("y confirm"), "{shown}");
+    send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let scrolled = buffer_text(&mut app, 80, 16);
+    assert!(scrolled.contains("y confirm"), "{scrolled}");
+    assert!(scrolled.contains("linked note"), "{scrolled}");
 }
 
 #[test]

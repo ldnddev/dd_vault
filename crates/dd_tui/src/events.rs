@@ -277,11 +277,30 @@ fn handle_help(app: &mut App, evt: Event) -> Result<()> {
 }
 
 fn handle_theme(app: &mut App, evt: Event) -> Result<()> {
-    if app.modal.is_none() {
-        app.settings_modal = false;
-    } else if app.settings_modal {
+    if let Event::Key(k) = &evt {
+        let quitting = matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::Leave {
+                    next: crate::app::LeaveNext::Quit,
+                },
+                ..
+            })
+        );
+        if k.code == KeyCode::Char('q') && k.modifiers.contains(KeyModifiers::CONTROL) && !quitting
+        {
+            app.request_quit(false);
+            if app.modal.is_some() {
+                app.settings_modal = true;
+            }
+            return Ok(());
+        }
+    }
+    if app.modal.is_some() {
+        app.settings_modal = true;
         return handle_modal(app, evt);
     }
+    app.settings_modal = false;
     match evt {
         Event::Key(k) => {
             if k.code == KeyCode::Char('q') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -503,6 +522,7 @@ fn confirm_tag(kind: &ConfirmKind) -> usize {
         ConfirmKind::Leave { .. } => 7,
         ConfirmKind::DiskConflict { .. } => 8,
         ConfirmKind::AiReview => 9,
+        ConfirmKind::SaveFailed { .. } => 10,
     }
 }
 
@@ -511,6 +531,25 @@ fn handle_confirm_key(app: &mut App, k: KeyEvent) {
         Some(Modal::Confirm { kind, .. }) => kind.clone(),
         _ => return,
     };
+    match k.code {
+        KeyCode::Up => {
+            app.modal_scroll = app.modal_scroll.saturating_sub(1);
+            return;
+        }
+        KeyCode::Down => {
+            app.modal_scroll = app.modal_scroll.saturating_add(1);
+            return;
+        }
+        KeyCode::PageUp => {
+            app.modal_scroll = app.modal_scroll.saturating_sub(8);
+            return;
+        }
+        KeyCode::PageDown => {
+            app.modal_scroll = app.modal_scroll.saturating_add(8);
+            return;
+        }
+        _ => {}
+    }
     match kind {
         ConfirmKind::Leave { .. } => match k.code {
             KeyCode::Char('s') | KeyCode::Char('S') => app.leave_save(),
@@ -535,6 +574,21 @@ fn handle_confirm_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('o') | KeyCode::Char('O') => app.open_ai_original(),
             KeyCode::Char('c') | KeyCode::Char('C') => app.copy_held_ai(),
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('D') => app.dismiss_held_ai(),
+            _ => {}
+        },
+        ConfirmKind::Delete { .. } => match k.code {
+            KeyCode::Char('t') | KeyCode::Char('T') => app.confirm_action(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
+            _ => {}
+        },
+        ConfirmKind::SaveFailed { rel } => match k.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                app.save_note();
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => app.save_conflict_copy(&rel),
+            KeyCode::Esc => {
+                app.modal = app.restore_modal.take().map(|modal| *modal);
+            }
             _ => {}
         },
         _ => match k.code {

@@ -164,6 +164,10 @@ pub enum ConfirmKind {
     },
     /// A finished AI reply no longer matches the note that requested it.
     AiReview,
+    /// The write failed before replacing the file.
+    SaveFailed {
+        rel: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +323,9 @@ pub struct App {
     pub pending_disk_prompt: Option<PathBuf>,
     /// Notice opened from a conflict. Esc returns to that conflict.
     pub restore_modal: Option<Box<Modal>>,
+    /// Rows scrolled inside the active confirm dialog.
+    pub modal_scroll: u16,
+    pub(crate) modal_anchor: String,
     /// Preview pane was drawn on the last frame. Tab skips it when false.
     pub preview_room: bool,
     pub git: GitStatus,
@@ -497,6 +504,8 @@ impl App {
             disk_seen: None,
             pending_disk_prompt: None,
             restore_modal: None,
+            modal_scroll: 0,
+            modal_anchor: String::new(),
             preview_room: true,
             git: GitStatus::default(),
             git_rx: None,
@@ -845,13 +854,65 @@ impl App {
                 });
                 self.push_toast(ToastLevel::Success, format!("Saved {rel}"));
                 self.refresh_git();
+                if matches!(
+                    self.modal,
+                    Some(Modal::Confirm {
+                        kind: ConfirmKind::SaveFailed { .. },
+                        ..
+                    })
+                ) {
+                    self.modal = self.restore_modal.take().map(|modal| *modal);
+                }
                 true
             }
             Err(err) => {
-                self.push_toast(ToastLevel::Error, format!("Save failed: {err}"));
+                self.show_save_failed(rel_path, &err.to_string());
                 false
             }
         }
+    }
+
+    fn show_save_failed(&mut self, rel: PathBuf, err: &str) {
+        let already = matches!(
+            self.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::SaveFailed { .. },
+                ..
+            })
+        );
+        if !already {
+            self.restore_modal = self.modal.take().map(Box::new);
+        }
+        let name = rel.display().to_string();
+        self.modal = Some(Modal::Confirm {
+            kind: ConfirmKind::SaveFailed { rel },
+            message: format!(
+                "Save failed: {err}\n{name} on disk was not changed.\nYour draft is still here."
+            ),
+        });
+    }
+
+    pub(crate) fn remap_open_paths(&mut self, from: &Path, to: &Path) {
+        if let Some(rel) = self.editor.rel.clone() {
+            if let Some(next) = dd_vault_core::remap_moved_path(Path::new(&rel), from, to) {
+                if let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) {
+                    if let Ok(abs) = dd_vault_core::confined_path(&root, &next) {
+                        self.editor.path = Some(abs);
+                    }
+                }
+                self.editor.rel = Some(next.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(seen) = self.disk_seen.as_mut() {
+            if let Some(next) = dd_vault_core::remap_moved_path(&seen.rel, from, to) {
+                seen.rel = next;
+            }
+        }
+        self.jumps.map_rels(|rel| {
+            if let Some(next) = dd_vault_core::remap_moved_path(rel, from, to) {
+                *rel = next;
+            }
+        });
     }
 
     fn disk_conflicts(&self, root: &Path, rel: &Path) -> bool {
@@ -1076,7 +1137,7 @@ impl App {
             }
             match dd_vault_core::write_vault_file(&root, &dest, text.as_bytes()) {
                 Ok(_) => {
-                    self.modal = None;
+                    self.modal = self.restore_modal.take().map(|modal| *modal);
                     self.push_toast(
                         ToastLevel::Success,
                         format!("Saved a copy at {}", dest.display()),

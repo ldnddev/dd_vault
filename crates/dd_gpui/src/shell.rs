@@ -12,11 +12,11 @@ use dd_edit::{
 use dd_render::encode_png_rgba;
 use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
-    ReindexReport, Session, TreeState, Vault, VaultConfig, confined_path, create_dir, create_file,
-    delete_entry, ensure_daily, external_open_target, is_external_url, launch_default_app, link_at,
-    load_secret_patterns, middle_ellipsis, name_column_budget, parse_note, read_vault_bytes,
-    read_vault_text,
-    rename_entry, status, today_ymd, tree_title_text, usable_credentials, validate_entry_name,
+    ReindexReport, Session, TreeState, Vault, VaultConfig, confined_path, count_entry_files,
+    create_dir, create_file, ensure_daily, external_open_target, is_external_url,
+    launch_default_app, link_at, load_secret_patterns, middle_ellipsis, name_column_budget,
+    parse_note, read_vault_bytes, read_vault_text, remap_moved_path, rename_entry, status,
+    today_ymd, trash_entry, tree_title_text, usable_credentials, validate_entry_name,
     wikilink_new_rel, write_vault_file,
 };
 use gpui::prelude::*;
@@ -157,8 +157,12 @@ enum LeaveNext {
 
 #[derive(Clone)]
 enum Confirm {
-    Leave { next: LeaveNext },
-    DiskConflict { rel: PathBuf },
+    Leave {
+        next: LeaveNext,
+    },
+    DiskConflict {
+        rel: PathBuf,
+    },
     AiReview,
     Navigate(NavigateTo),
     CreateNote {
@@ -173,6 +177,9 @@ enum Confirm {
         path: String,
     },
     Delete {
+        rel: PathBuf,
+    },
+    SaveFailed {
         rel: PathBuf,
     },
     AiSend {
@@ -1420,7 +1427,15 @@ impl Shell {
     fn footer_text(&self) -> String {
         if self.confirm.is_some() {
             return match self.confirm {
-                Some(Confirm::Delete { .. }) => "y delete    n keep    Esc cancel".into(),
+                Some(Confirm::Delete { .. }) => "t move to trash    Esc cancel".into(),
+                Some(Confirm::Leave { .. }) => {
+                    "s save and continue    d discard    Esc cancel".into()
+                }
+                Some(Confirm::DiskConflict { .. }) => {
+                    "c compare    s save a copy    r reload    Esc cancel".into()
+                }
+                Some(Confirm::AiReview) => "o open original    c copy    Esc dismiss".into(),
+                Some(Confirm::SaveFailed { .. }) => "r retry    s save a copy    Esc cancel".into(),
                 Some(Confirm::ReloadDisk { .. }) => "y reload    n keep    Esc cancel".into(),
                 Some(Confirm::ForgetVault { .. }) => "y forget    n keep    Esc cancel".into(),
                 Some(Confirm::CreateNote { .. }) => "y create    n cancel    Esc cancel".into(),
@@ -1517,12 +1532,28 @@ impl Shell {
                 "Remove vault '{name}' from the list? The folder on disk is not deleted. {path}"
             )),
             Some(Confirm::Delete { rel }) => {
-                let is_dir = self.open.as_ref().is_some_and(|open| {
-                    confined_path(&open.vault.root, rel).is_ok_and(|path| path.is_dir())
+                let count = self
+                    .open
+                    .as_ref()
+                    .and_then(|open| count_entry_files(&open.vault.root, rel).ok())
+                    .unwrap_or(0);
+                let unsaved = self.open.as_ref().is_some_and(|open| {
+                    open.editor.dirty
+                        && open.editor.rel.as_deref().is_some_and(|current| {
+                            let current = Path::new(current);
+                            current == rel.as_path() || current.starts_with(rel)
+                        })
                 });
-                let kind = if is_dir { "folder" } else { "file" };
-                Some(format!("Delete {kind} {}?", rel.display()))
+                let mut message = format!("Move {} to trash?\n{count} item(s).", rel.display());
+                if unsaved {
+                    message.push_str(&format!("\nUnsaved edits in {note} will close."));
+                }
+                Some(message)
             }
+            Some(Confirm::SaveFailed { rel }) => Some(format!(
+                "Save failed.\n{} on disk was not changed.\nYour draft is still here.",
+                rel.display()
+            )),
             Some(Confirm::AiSend { message }) => Some(message.clone()),
             None => None,
         }
@@ -1683,7 +1714,13 @@ impl Shell {
     fn handle_confirm(&mut self, press: KeyPress<'_>) -> Effect {
         if matches!(
             self.confirm,
-            Some(Confirm::Leave { .. } | Confirm::DiskConflict { .. } | Confirm::AiReview)
+            Some(
+                Confirm::Leave { .. }
+                    | Confirm::DiskConflict { .. }
+                    | Confirm::AiReview
+                    | Confirm::Delete { .. }
+                    | Confirm::SaveFailed { .. },
+            )
         ) {
             return self.handle_choice(press);
         }
@@ -1705,13 +1742,14 @@ impl Shell {
             return Effect::None;
         }
         let effect = match confirm {
-            Some(Confirm::Leave { .. } | Confirm::DiskConflict { .. } | Confirm::AiReview) => {
-                Effect::None
-            }
+            Some(
+                Confirm::Leave { .. }
+                | Confirm::DiskConflict { .. }
+                | Confirm::AiReview
+                | Confirm::Delete { .. }
+                | Confirm::SaveFailed { .. },
+            ) => Effect::None,
             Some(Confirm::Navigate(to)) => {
-                if let Some(open) = &mut self.open {
-                    open.editor.dirty = false;
-                }
                 self.navigate_clean(to);
                 Effect::None
             }
@@ -1736,10 +1774,6 @@ impl Shell {
                 } else {
                     self.forget_vault(&path, &name);
                 }
-                Effect::None
-            }
-            Some(Confirm::Delete { rel }) => {
-                self.delete_rel(rel);
                 Effect::None
             }
             Some(Confirm::AiSend { .. }) => {
@@ -1809,6 +1843,32 @@ impl Shell {
                 _ if escape || letter == Some('d') => {
                     self.held_ai = None;
                     self.confirm = None;
+                    Effect::None
+                }
+                _ => Effect::None,
+            },
+            Some(Confirm::Delete { rel }) => match letter {
+                Some('t') => {
+                    self.trash_rel(rel);
+                    Effect::None
+                }
+                _ if escape || letter == Some('n') => {
+                    self.confirm = None;
+                    Effect::None
+                }
+                _ => Effect::None,
+            },
+            Some(Confirm::SaveFailed { rel }) => match letter {
+                Some('r') => {
+                    self.save();
+                    Effect::None
+                }
+                Some('s') => {
+                    self.save_conflict_copy(&rel);
+                    Effect::None
+                }
+                _ if escape => {
+                    self.confirm = self.restore_confirm.take();
                     Effect::None
                 }
                 _ => Effect::None,
@@ -2000,7 +2060,7 @@ impl Shell {
             }
             match write_vault_file(&root, &dest, text.as_bytes()) {
                 Ok(_) => {
-                    self.confirm = None;
+                    self.confirm = self.restore_confirm.take();
                     self.status = Some(format!("Saved a copy at {}", dest.display()));
                     self.refresh_git();
                 }
@@ -2286,18 +2346,19 @@ impl Shell {
                 if let Some(open) = &mut self.open {
                     open.editor.path = Some(path);
                     open.editor.mark_saved();
-                    open.disk_seen = Some((
-                        rel_path,
-                        dd_vault_core::content_stamp(text.as_bytes()),
-                    ));
+                    open.disk_seen =
+                        Some((rel_path, dd_vault_core::content_stamp(text.as_bytes())));
                 }
                 self.status = Some(format!("Saved {rel}"));
                 self.persist();
                 self.refresh_git();
+                if matches!(self.confirm, Some(Confirm::SaveFailed { .. })) {
+                    self.confirm = self.restore_confirm.take();
+                }
                 true
             }
             Err(err) => {
-                self.status = Some(format!("Save failed: {err}"));
+                self.show_save_failed(rel_path, &err.to_string());
                 false
             }
         }
@@ -2353,10 +2414,7 @@ impl Shell {
                 editor.follow_caret = true;
                 open.editor = editor;
                 let root = open.vault.root.clone();
-                open.disk_seen = Some((
-                    rel.clone(),
-                    disk_stamp(&root, &rel),
-                ));
+                open.disk_seen = Some((rel.clone(), disk_stamp(&root, &rel)));
                 open.tree.reveal(&rel);
                 self.focus_after_open();
                 self.confirm = None;
@@ -3396,13 +3454,50 @@ impl Shell {
         Effect::None
     }
 
-    fn delete_rel(&mut self, rel: PathBuf) {
-        let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
+    fn show_save_failed(&mut self, rel: PathBuf, err: &str) {
+        if !matches!(self.confirm, Some(Confirm::SaveFailed { .. })) {
+            self.restore_confirm = self.confirm.take();
+        }
+        self.status = Some(format!("Save failed: {err}"));
+        self.confirm = Some(Confirm::SaveFailed { rel });
+    }
+
+    fn remap_open_paths(&mut self, from: &Path, to: &Path) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let root = open.vault.root.clone();
+        if let Some(rel) = open.editor.rel.clone()
+            && let Some(next) = remap_moved_path(Path::new(&rel), from, to)
+        {
+            if let Ok(abs) = confined_path(&root, &next) {
+                open.editor.path = Some(abs);
+            }
+            open.editor.rel = Some(next.to_string_lossy().into_owned());
+        }
+        if let Some((rel, _)) = open.disk_seen.as_mut()
+            && let Some(next) = remap_moved_path(rel, from, to)
+        {
+            *rel = next;
+        }
+        open.jumps.map_rels(|rel| {
+            if let Some(next) = remap_moved_path(rel, from, to) {
+                *rel = next;
+            }
+        });
+    }
+
+    fn trash_rel(&mut self, rel: PathBuf) {
+        let Some((root, meta)) = self
+            .open
+            .as_ref()
+            .map(|open| (open.vault.root.clone(), open.vault.meta_dir.clone()))
+        else {
             self.confirm = None;
             return;
         };
-        match delete_entry(&root, &rel) {
-            Ok(()) => {
+        match trash_entry(&root, &meta, &rel) {
+            Ok(_) => {
                 if let Some(open) = &mut self.open {
                     if let Some(current) = open.editor.rel.clone().map(PathBuf::from)
                         && (current == rel || current.starts_with(&rel))
@@ -3415,7 +3510,7 @@ impl Shell {
                 self.queue_reindex();
                 self.persist();
                 self.refresh_git();
-                self.status = Some(format!("Deleted {}", rel.display()));
+                self.status = Some(format!("Moved {} to trash", rel.display()));
             }
             Err(err) => self.status = Some(err.to_string()),
         }
@@ -3558,14 +3653,8 @@ impl Shell {
             .strip_prefix(&root)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| PathBuf::from(&name));
+        self.remap_open_paths(&rel, &new_rel);
         if let Some(open) = &mut self.open {
-            let old = rel.to_string_lossy();
-            if open.editor.rel.as_deref() == Some(old.as_ref()) {
-                if let Ok(abs) = confined_path(&root, &new_rel) {
-                    open.editor.path = Some(abs);
-                }
-                open.editor.rel = Some(new_rel.to_string_lossy().into_owned());
-            }
             reload_tree(open);
             open.tree.dismiss_filter();
             open.tree.reveal(&new_rel);
@@ -4208,9 +4297,11 @@ impl Shell {
         if self.saw_stamp(rel, &stamp) {
             return;
         }
-        let same = std::str::from_utf8(&disk)
-            .ok()
-            .is_some_and(|text| self.open.as_ref().is_some_and(|open| text == open.editor.text()));
+        let same = std::str::from_utf8(&disk).ok().is_some_and(|text| {
+            self.open
+                .as_ref()
+                .is_some_and(|open| text == open.editor.text())
+        });
         if same {
             if let Some(open) = &mut self.open {
                 open.disk_seen = Some((rel.to_path_buf(), stamp));
@@ -6641,12 +6732,6 @@ impl Render for Shell {
                     entity.clone(),
                 ))
             })
-            .when(frame.confirm.is_some(), |this| {
-                this.child(confirm_bar(
-                    &theme,
-                    frame.confirm.as_deref().unwrap_or_default(),
-                ))
-            })
             .when(frame.help.is_some(), |this| {
                 this.child(help_panel(
                     &theme,
@@ -6672,6 +6757,12 @@ impl Render for Shell {
                         port: ScrollHandle::new(),
                     }),
                     entity.clone(),
+                ))
+            })
+            .when(frame.confirm.is_some(), |this| {
+                this.child(confirm_bar(
+                    &theme,
+                    frame.confirm.as_deref().unwrap_or_default(),
                 ))
             })
             .when(!frame.toasts.is_empty(), |this| {
@@ -6748,33 +6839,25 @@ fn footer(theme: &GuiTheme, text: &str) -> gpui::Div {
         .child(text.to_string())
 }
 
-fn confirm_bar(theme: &GuiTheme, message: &str) -> gpui::Div {
-    let mut bar = div()
-        .px(px(8.))
-        .py(px(6.))
-        .max_h(px(LINE * 8.))
+fn confirm_bar(theme: &GuiTheme, message: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("confirm-scroll")
+        .absolute()
+        .left(px(24.))
+        .right(px(24.))
+        .bottom(px(CHROME + 8.))
+        .max_h(px(LINE * 12.))
         .flex()
         .flex_col()
-        .overflow_hidden()
+        .px(px(8.))
+        .py(px(6.))
+        .overflow_y_scroll()
         .bg(rgb(theme.modal_background))
-        .text_color(rgb(theme.modal_header))
-        .border_t_1()
-        .border_color(rgb(theme.border_active));
-    for line in message.split('\n') {
-        let shown = if line.is_empty() {
-            " ".to_string()
-        } else {
-            line.to_string()
-        };
-        bar = bar.child(
-            div()
-                .h(px(LINE))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(shown),
-        );
-    }
-    bar
+        .text_color(rgb(theme.modal_text))
+        .border_1()
+        .border_color(rgb(theme.border_active))
+        .whitespace_normal()
+        .child(message.to_string())
 }
 
 fn picker_body(

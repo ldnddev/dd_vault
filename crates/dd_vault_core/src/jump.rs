@@ -54,6 +54,12 @@ impl JumpList {
         Some(dest)
     }
 
+    pub fn map_rels(&mut self, mut f: impl FnMut(&mut PathBuf)) {
+        for jump in self.back.iter_mut().chain(self.forward.iter_mut()) {
+            f(&mut jump.rel);
+        }
+    }
+
     pub fn forward(&mut self, current: Jump) -> Option<Jump> {
         let dest = self.forward.pop()?;
         if self.back.last() != Some(&current) {

@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Error;
 
@@ -18,6 +20,27 @@ const O_NOFOLLOW: i32 = 0x0100;
     ))
 ))]
 const O_NOFOLLOW: i32 = 0;
+
+thread_local! {
+    static FAIL_REPLACE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The next atomic replace fails after the temporary file is written.
+///
+/// Tests in other crates call this. A release build leaves the flag unset.
+pub fn fail_next_replace() {
+    FAIL_REPLACE.with(|flag| flag.set(true));
+}
+
+fn take_replace_failure() -> bool {
+    FAIL_REPLACE.with(|flag| {
+        let fail = flag.get();
+        if fail {
+            flag.set(false);
+        }
+        fail
+    })
+}
 
 pub fn validate_entry_name(name: &str) -> Result<(), Error> {
     let name = name.trim();
@@ -152,6 +175,162 @@ pub fn rename_entry(root: &Path, from_rel: &Path, new_name: &str) -> Result<Path
     Ok(dest)
 }
 
+/// Move `rel` into `meta_dir/trash` so it can be restored.
+pub fn trash_entry(root: &Path, meta_dir: &Path, rel: &Path) -> Result<PathBuf, Error> {
+    let dest = vault_entry(root, rel)?;
+    let meta = fs::symlink_metadata(&dest).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Error::NotFound(dest.clone())
+        } else {
+            Error::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::OutsideVault(rel.display().to_string()));
+    }
+    let trash_root = meta_dir.join("trash");
+    fs::create_dir_all(&trash_root)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let leaf = rel
+        .file_name()
+        .map(|name| name.to_string_lossy().replace(['/', '\\'], "_"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "item".into());
+    let mut bucket = trash_root.join(format!("{stamp}-{leaf}"));
+    let mut n = 1;
+    while bucket.exists() {
+        n += 1;
+        bucket = trash_root.join(format!("{stamp}-{leaf}-{n}"));
+    }
+    fs::create_dir(&bucket)?;
+    fs::write(bucket.join("original"), rel.to_string_lossy().as_bytes())?;
+    fs::rename(&dest, bucket.join("payload"))?;
+    Ok(bucket)
+}
+
+/// How many files a restore put back, and how many newer files it left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrashRestore {
+    pub restored: usize,
+    pub skipped: usize,
+}
+
+/// Put a trashed entry back. A file already at the destination stays when it is newer.
+pub fn restore_trash(root: &Path, bucket: &Path) -> Result<TrashRestore, Error> {
+    let original = fs::read_to_string(bucket.join("original"))?;
+    let rel = PathBuf::from(original.trim());
+    let payload = bucket.join("payload");
+    let mut restored = 0;
+    let mut skipped = 0;
+    restore_node(root, &rel, &payload, &mut restored, &mut skipped)?;
+    if skipped == 0 {
+        let _ = fs::remove_dir_all(bucket);
+    }
+    Ok(TrashRestore { restored, skipped })
+}
+
+fn restore_node(
+    root: &Path,
+    rel: &Path,
+    src: &Path,
+    restored: &mut usize,
+    skipped: &mut usize,
+) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return place_file(root, rel, src, restored, skipped);
+    }
+    let dest_dir = vault_entry(root, rel)?;
+    if fs::symlink_metadata(&dest_dir).is_err() {
+        fs::create_dir_all(&dest_dir)?;
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        restore_node(
+            root,
+            &rel.join(entry.file_name()),
+            &entry.path(),
+            restored,
+            skipped,
+        )?;
+    }
+    Ok(())
+}
+
+fn place_file(
+    root: &Path,
+    rel: &Path,
+    src: &Path,
+    restored: &mut usize,
+    skipped: &mut usize,
+) -> Result<(), Error> {
+    let dest = vault_entry(root, rel)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest) {
+        if dest_meta.is_dir() {
+            *skipped += 1;
+            return Ok(());
+        }
+        let dest_time = dest_meta.modified().unwrap_or(UNIX_EPOCH);
+        let src_time = fs::symlink_metadata(src)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if dest_time > src_time {
+            *skipped += 1;
+            return Ok(());
+        }
+        fs::remove_file(&dest)?;
+    }
+    if fs::rename(src, &dest).is_err() {
+        fs::copy(src, &dest)?;
+        fs::remove_file(src)?;
+    }
+    *restored += 1;
+    Ok(())
+}
+
+/// Files under `rel`. A single file counts as one. Symlinks are not followed.
+pub fn count_entry_files(root: &Path, rel: &Path) -> Result<usize, Error> {
+    let dest = vault_entry(root, rel)?;
+    Ok(count_files(&dest))
+}
+
+fn count_files(path: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 1;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| count_files(&entry.path()))
+        .sum()
+}
+
+/// Path after `from` was renamed to `to`. Descendants move with the folder.
+pub fn remap_moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    if from.as_os_str().is_empty() {
+        return None;
+    }
+    if path == from {
+        return Some(to.to_path_buf());
+    }
+    if path.starts_with(from) {
+        let rest = path.strip_prefix(from).ok()?;
+        return Some(to.join(rest));
+    }
+    None
+}
+
 pub fn delete_entry(root: &Path, rel: &Path) -> Result<(), Error> {
     let dest = vault_entry(root, rel)?;
     let meta = fs::symlink_metadata(&dest).map_err(|err| {
@@ -282,19 +461,61 @@ fn read_limited(path: &Path, max_bytes: u64, prefix_ok: bool) -> Result<Vec<u8>,
 }
 
 fn write_nofollow(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::OutsideVault(path.display().to_string()));
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW);
+    let temp = temp_sibling(path)?;
+    let write_result = (|| -> Result<(), Error> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(O_NOFOLLOW);
+            opts.mode(0o644);
+        }
+        let mut file = opts.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                fs::set_permissions(&temp, meta.permissions())?;
+            }
+        }
+        if take_replace_failure() {
+            return Err(Error::Io(std::io::Error::other("injected replace failure")));
+        }
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    write_result
+}
+
+fn temp_sibling(path: &Path) -> Result<PathBuf, Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+    for n in 0..100 {
+        let name = if n == 0 {
+            format!(".{file_name}.ddvault-tmp-{pid}")
+        } else {
+            format!(".{file_name}.ddvault-tmp-{pid}-{n}")
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Io(std::io::Error::other("no temporary name")))
 }
 
 pub fn rel_from_root(root: &Path, abs: &Path) -> PathBuf {
@@ -423,5 +644,81 @@ mod tests {
                 "fresh\n"
             );
         }
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_original_bytes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        let rel = Path::new("notes/hello.md");
+        write_vault_file(root, rel, b"original\n").unwrap();
+        fail_next_replace();
+        let err = write_vault_file(root, rel, b"partial\n").unwrap_err();
+        assert!(err.to_string().contains("injected"));
+        assert_eq!(fs::read(root.join(rel)).unwrap(), b"original\n");
+        assert!(fs::read_dir(root.join("notes"))
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains("ddvault-tmp")));
+        write_vault_file(root, rel, b"saved\n").unwrap();
+        assert_eq!(fs::read(root.join(rel)).unwrap(), b"saved\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_keeps_the_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        let rel = Path::new("note.md");
+        write_vault_file(root, rel, b"one\n").unwrap();
+        let path = root.join(rel);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        write_vault_file(root, rel, b"two\n").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(fs::read(&path).unwrap(), b"two\n");
+    }
+
+    #[test]
+    fn trash_restores_a_nested_folder_without_clobbering_newer_files() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        let meta = root.join("meta");
+        fs::create_dir_all(root.join("notes/projects")).unwrap();
+        fs::write(root.join("notes/projects/a.md"), "old a\n").unwrap();
+        fs::write(root.join("notes/projects/b.md"), "old b\n").unwrap();
+        let bucket = trash_entry(root, &meta, Path::new("notes/projects")).unwrap();
+        assert!(!root.join("notes/projects").exists());
+        fs::create_dir_all(root.join("notes/projects")).unwrap();
+        let newer = root.join("notes/projects/a.md");
+        fs::write(&newer, "newer a\n").unwrap();
+        let file = fs::File::options().write(true).open(&newer).unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(120))
+            .unwrap();
+        let report = restore_trash(root, &bucket).unwrap();
+        assert_eq!(fs::read_to_string(&newer).unwrap(), "newer a\n");
+        assert_eq!(
+            fs::read_to_string(root.join("notes/projects/b.md")).unwrap(),
+            "old b\n"
+        );
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.restored, 1);
+    }
+
+    #[test]
+    fn remap_moved_path_keeps_descendants() {
+        let from = Path::new("notes/projects");
+        let to = Path::new("notes/work");
+        assert_eq!(
+            remap_moved_path(Path::new("notes/projects/Plan.md"), from, to).unwrap(),
+            PathBuf::from("notes/work/Plan.md")
+        );
+        assert_eq!(
+            remap_moved_path(from, from, to).unwrap(),
+            PathBuf::from("notes/work")
+        );
+        assert!(remap_moved_path(Path::new("notes/projects-old/Plan.md"), from, to).is_none());
     }
 }

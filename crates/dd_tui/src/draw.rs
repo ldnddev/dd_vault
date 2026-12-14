@@ -1820,14 +1820,30 @@ fn confirm_hint(app: &App) -> &'static str {
             kind: crate::app::ConfirmKind::AiReview,
             ..
         }) => "o open original    c copy    Esc dismiss",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::Delete { .. },
+            ..
+        }) => "t move to trash    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::SaveFailed { .. },
+            ..
+        }) => "r retry    s save a copy    Esc cancel",
         _ => "y confirm    n / Esc cancel",
     }
 }
 
-fn render_confirm(frame: &mut Frame, app: &App) {
-    let Some(Modal::Confirm { message, .. }) = &app.modal else {
+fn render_confirm(frame: &mut Frame, app: &mut App) {
+    let Some(message) = app.modal.as_ref().and_then(|modal| match modal {
+        Modal::Confirm { message, .. } => Some(message.clone()),
+        _ => None,
+    }) else {
         return;
     };
+    let anchor = format!("{:?}:{}", confirm_kind_anchor(&app.modal), message.len());
+    if app.modal_anchor != anchor {
+        app.modal_anchor = anchor;
+        app.modal_scroll = 0;
+    }
     let tall = matches!(
         app.modal,
         Some(Modal::Confirm {
@@ -1836,20 +1852,15 @@ fn render_confirm(frame: &mut Frame, app: &App) {
         })
     );
     let screen = frame.area();
-    let inner_w = screen.width.saturating_sub(8).clamp(24, if tall { 78 } else { 68 });
+    let inner_w = screen
+        .width
+        .saturating_sub(8)
+        .clamp(24, if tall { 78 } else { 68 });
     let wrap_at = inner_w as usize;
-    let mut body = 0u16;
-    for line in message.lines() {
-        let len = line.chars().count();
-        let rows = if len == 0 {
-            1
-        } else {
-            len.div_ceil(wrap_at.max(1)) as u16
-        };
-        body = body.saturating_add(rows.max(1));
-    }
-    body = body.saturating_add(2);
-    let height = (body + 2).clamp(6, screen.height.saturating_sub(1).max(6));
+    let wrapped = wrap_lines(&message, wrap_at.max(1));
+    let max_h = screen.height.saturating_sub(2).max(5);
+    let want = (wrapped.len() as u16).saturating_add(3);
+    let height = want.clamp(5, max_h);
     let width = (inner_w + 2).min(screen.width.max(1));
     let area = Rect {
         x: screen.x + screen.width.saturating_sub(width) / 2,
@@ -1874,15 +1885,77 @@ fn render_confirm(frame: &mut Frame, app: &App) {
         );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
     let hint = confirm_hint(app);
-    let mut lines: Vec<Line> = message.lines().map(|l| Line::from(l.to_string())).collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        hint,
-        Style::default().fg(app.theme.text_secondary),
-    )));
-    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(body, inner);
+    let hint_row = Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(1),
+        width: inner.width,
+        height: 1,
+    };
+    let body_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height.saturating_sub(1),
+    };
+    let max_scroll = wrapped.len().saturating_sub(body_area.height as usize);
+    let start = (app.modal_scroll as usize).min(max_scroll);
+    let visible: Vec<Line> = wrapped
+        .iter()
+        .skip(start)
+        .take(body_area.height as usize)
+        .map(|line| Line::from(line.clone()))
+        .collect();
+    frame.render_widget(Paragraph::new(visible), body_area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            hint,
+            Style::default().fg(app.theme.text_secondary),
+        )),
+        hint_row,
+    );
+}
+
+fn confirm_kind_anchor(modal: &Option<Modal>) -> usize {
+    match modal {
+        Some(Modal::Confirm { kind, .. }) => match kind {
+            crate::app::ConfirmKind::Delete { .. } => 1,
+            crate::app::ConfirmKind::Discard { .. } => 2,
+            crate::app::ConfirmKind::ReloadDisk { .. } => 3,
+            crate::app::ConfirmKind::AiSend => 4,
+            crate::app::ConfirmKind::ForgetVault { .. } => 5,
+            crate::app::ConfirmKind::CreateNote { .. } => 6,
+            crate::app::ConfirmKind::Leave { .. } => 7,
+            crate::app::ConfirmKind::DiskConflict { .. } => 8,
+            crate::app::ConfirmKind::AiReview => 9,
+            crate::app::ConfirmKind::SaveFailed { .. } => 10,
+        },
+        _ => 0,
+    }
+}
+
+fn wrap_lines(message: &str, width: usize) -> Vec<String> {
+    let mut wrapped = Vec::new();
+    for line in message.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        let mut index = 0;
+        while index < chars.len() {
+            let end = (index + width).min(chars.len());
+            wrapped.push(chars[index..end].iter().collect());
+            index = end;
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(String::new());
+    }
+    wrapped
 }
 
 fn paint_scrollbar(

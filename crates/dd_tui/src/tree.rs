@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::app::{App, ConfirmKind, Modal, PromptKind};
 use crate::toasts::ToastLevel;
 use dd_vault_core::{
-    create_dir, create_file, delete_entry, rename_entry, validate_entry_name, NodeKind as CoreKind,
+    create_dir, create_file, rename_entry, validate_entry_name, NodeKind as CoreKind,
 };
 
 impl App {
@@ -80,14 +80,22 @@ impl App {
         if row.name == ".." {
             return;
         }
-        let kind = if row.kind == CoreKind::Dir {
-            "folder"
-        } else {
-            "file"
-        };
-        let message = format!("Delete {kind} {}?", row.rel.display());
+        let rel = row.rel.clone();
+        let count = self
+            .vault
+            .as_ref()
+            .and_then(|vault| dd_vault_core::count_entry_files(&vault.root, &rel).ok())
+            .unwrap_or(0);
+        let open = self.editor.rel.as_deref().map(Path::new);
+        let unsaved = self.editor.dirty
+            && open.is_some_and(|open| open == rel.as_path() || open.starts_with(&rel));
+        let mut message = format!("Move {} to trash?\n{count} item(s).", rel.display());
+        if unsaved {
+            let name = self.editor.rel.as_deref().unwrap_or("this note");
+            message.push_str(&format!("\nUnsaved edits in {name} will close."));
+        }
         self.modal = Some(Modal::Confirm {
-            kind: ConfirmKind::Delete { rel: row.rel },
+            kind: ConfirmKind::Delete { rel },
             message,
         });
     }
@@ -163,13 +171,8 @@ impl App {
                             .strip_prefix(&vault.root)
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|_| PathBuf::from(name));
-                        let old = rel.to_string_lossy();
-                        if self.editor.rel.as_deref() == Some(old.as_ref()) {
-                            if let Ok(abs) = dd_vault_core::confined_path(&vault.root, &new_rel) {
-                                self.editor.path = Some(abs);
-                            }
-                            self.editor.rel = Some(new_rel.to_string_lossy().into_owned());
-                        }
+                        self.remap_open_paths(&rel, &new_rel);
+                        self.save_session();
                         self.modal = None;
                         self.reload_tree();
                         self.tree.dismiss_filter();
@@ -225,24 +228,29 @@ impl App {
             return;
         };
         match kind {
-            ConfirmKind::Delete { rel } => match delete_entry(&vault.root, &rel) {
-                Ok(()) => {
-                    if let Some(open) = &self.editor.rel {
-                        let open_path = PathBuf::from(open);
-                        if open_path == rel || open_path.starts_with(&rel) {
-                            self.editor = dd_edit::Editor::empty();
+            ConfirmKind::Delete { rel } => {
+                let meta = vault.meta_dir.clone();
+                match dd_vault_core::trash_entry(&vault.root, &meta, &rel) {
+                    Ok(_) => {
+                        if let Some(open) = &self.editor.rel {
+                            let open_path = PathBuf::from(open);
+                            if open_path == rel || open_path.starts_with(&rel) {
+                                self.editor = dd_edit::Editor::empty();
+                            }
                         }
+                        self.modal = None;
+                        self.reload_tree();
+                        self.refresh_git();
+                        self.push_toast(
+                            ToastLevel::Success,
+                            format!("Moved {} to trash", rel.display()),
+                        );
                     }
-                    self.modal = None;
-                    self.reload_tree();
-                    self.refresh_git();
-                    self.push_toast(ToastLevel::Success, format!("Deleted {}", rel.display()));
+                    Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
                 }
-                Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
-            },
+            }
             ConfirmKind::Discard { next } => {
                 self.modal = None;
-                self.editor.dirty = false;
                 match next {
                     crate::app::DiscardNext::Navigate(to) => self.navigate_clean(to),
                 }
@@ -276,10 +284,11 @@ impl App {
                     self.load_note(rel);
                 }
             }
-            ConfirmKind::ForgetVault { .. } => {}
-            ConfirmKind::Leave { .. }
+            ConfirmKind::ForgetVault { .. }
+            | ConfirmKind::Leave { .. }
             | ConfirmKind::DiskConflict { .. }
-            | ConfirmKind::AiReview => {}
+            | ConfirmKind::AiReview
+            | ConfirmKind::SaveFailed { .. } => {}
             ConfirmKind::AiSend => {
                 self.modal = None;
                 self.start_pending_ai();
