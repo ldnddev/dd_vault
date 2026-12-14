@@ -59,6 +59,15 @@ fn f1_opens_and_closes() {
 }
 
 #[test]
+fn ctrl_q_quits_while_settings_is_open() {
+    let mut app = chrome_app();
+    send_key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    assert!(app.show_theme);
+    send_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(app.should_quit);
+}
+
+#[test]
 fn bracketed_paste_lands_in_one_step() {
     let mut app = chrome_app();
     app.pane = Pane::Editor;
@@ -1351,6 +1360,263 @@ fn ai_scripted_consent_inserts() {
         "{}",
         app.editor.text()
     );
+}
+
+#[test]
+fn reselecting_the_open_vault_keeps_the_draft() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let draft = app.editor.text();
+    let cursor = app.editor.cursor();
+    app.open_picker();
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.text(), draft);
+    assert_eq!(app.editor.cursor(), cursor);
+    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+}
+
+#[test]
+fn switching_or_quitting_asks_before_dropping_a_draft() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let first = init(&dir.path().join("notes")).expect("init");
+    let second = init(&dir.path().join("other")).expect("init");
+    std::fs::write(first.root.join("notes/hello.md"), "# hi\n").expect("note");
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.set_open_vault(first);
+    app.registry.register(&second);
+    app.toasts.clear();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let draft = app.editor.text();
+    app.open_picker();
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::Leave { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        app.modal
+    );
+    let text = buffer_text(&mut app, 100, 24);
+    assert!(text.contains("save and continue"), "{text}");
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!(app.editor.text(), draft);
+    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+    send_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.should_quit);
+    send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    assert!(app.should_quit);
+}
+
+#[test]
+fn forgetting_an_unrelated_vault_leaves_the_editor() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let first = init(&dir.path().join("notes")).expect("init");
+    let second = init(&dir.path().join("other")).expect("init");
+    std::fs::write(first.root.join("notes/hello.md"), "# hi\n").expect("note");
+    let mut app = chrome_app();
+    app.paths = Some(Paths::new(dir.path().join("cfg")));
+    app.set_open_vault(first);
+    app.registry.register(&second.clone());
+    app.toasts.clear();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.open_picker();
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.editor.dirty);
+    assert!(app.editor.text().contains('Q'));
+    assert_eq!(app.vault.as_ref().map(|vault| vault.name.as_str()), Some("notes"));
+    assert!(second.root.is_dir());
+    assert!(app.registry.vaults.iter().all(|entry| entry.name != "other"));
+}
+
+#[test]
+fn forgetting_the_open_vault_waits_for_the_draft() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.open_picker();
+    send_key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::Leave { .. },
+            ..
+        })
+    ));
+    assert!(app.vault.is_some());
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.editor.dirty);
+    assert!(app.vault.is_some());
+    assert_eq!(app.registry.vaults.len(), 1);
+}
+
+#[test]
+fn short_terminal_hides_preview_without_panic() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.preview_visible = true;
+    app.preview_split = 9;
+    app.pane = Pane::Preview;
+    let draft = app.editor.text();
+    for height in [15u16, 14, 13] {
+        let _ = buffer_text(&mut app, 80, height);
+        assert!(app.preview_visible, "height {height}");
+        assert_eq!(app.editor.text(), draft);
+        if height <= 14 {
+            assert_eq!(app.preview_area.height, 0, "height {height}");
+            assert_eq!(app.pane, Pane::Editor, "height {height}");
+        }
+    }
+    assert_eq!(app.preview_area.height, 0);
+    assert_eq!(app.preview_split, 9);
+    let _ = buffer_text(&mut app, 80, 24);
+    assert!(app.preview_area.height > 0, "preview returns when the terminal grows");
+    assert_eq!(app.editor.text(), draft);
+}
+
+#[test]
+fn kept_disk_version_does_not_hide_the_next_change() {
+    let (dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let abs = dir.path().join("notes/notes/hello.md");
+    std::fs::write(&abs, "# one\n").expect("write");
+    app.handle_fs_changes(std::slice::from_ref(&abs));
+    send_key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(app.editor.text().contains('Q'));
+    std::fs::write(&abs, "# two\n").expect("write");
+    app.handle_fs_changes(std::slice::from_ref(&abs));
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::ReloadDisk { .. },
+                ..
+            })
+        ),
+        "a later disk revision must ask again"
+    );
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    std::fs::remove_file(&abs).expect("remove");
+    std::fs::write(&abs, "# recreated\n").expect("write");
+    app.handle_fs_changes(&[abs]);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::ReloadDisk { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn save_refuses_an_unseen_external_revision() {
+    let (dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.modal.is_none(), "a normal save must not ask");
+    let abs = dir.path().join("notes/notes/hello.md");
+    assert!(std::fs::read_to_string(&abs).unwrap().contains('Q'));
+    std::fs::write(&abs, "# from outside\n").expect("write");
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('Z'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::DiskConflict { .. },
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read_to_string(&abs).unwrap(), "# from outside\n");
+    assert!(app.editor.text().contains('Z'));
+    let shown = buffer_text(&mut app, 100, 24);
+    assert!(shown.contains("save a copy"), "{shown}");
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(dir.path().join("notes/notes/hello.copy.md").is_file());
+    assert_eq!(std::fs::read_to_string(&abs).unwrap(), "# from outside\n");
+}
+
+#[test]
+fn an_unchanged_note_can_undo_an_ai_insert() {
+    let (_dir, mut app) = vault_app();
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    let before = app.editor.text();
+    app.ai.scripted = Some(vec!["UNIQUEAIOUT".into()]);
+    app.request_ai("say hi".into(), None);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    let start = std::time::Instant::now();
+    while app.ai.rx.is_some() && start.elapsed().as_secs() < 2 {
+        app.poll_ai();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.poll_ai();
+    assert!(app.editor.text().contains("UNIQUEAIOUT"));
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.pane = Pane::Editor;
+    send_key(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert_eq!(app.editor.text(), before);
+}
+
+#[test]
+fn a_delayed_ai_reply_stays_with_the_original_note() {
+    let (dir, mut app) = vault_app();
+    let root = dir.path().join("notes");
+    std::fs::write(root.join("notes/two.md"), "# two\n").expect("two");
+    app.load_note(std::path::PathBuf::from("notes/hello.md"));
+    app.ai.scripted = Some(vec!["UNIQUEAIOUT".into()]);
+    app.request_ai("say hi".into(), None);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    app.load_note(std::path::PathBuf::from("notes/two.md"));
+    let start = std::time::Instant::now();
+    while app.ai.rx.is_some() && start.elapsed().as_secs() < 2 {
+        app.poll_ai();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.poll_ai();
+    assert!(!app.editor.text().contains("UNIQUEAIOUT"), "{}", app.editor.text());
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/two.md"));
+    assert!(matches!(app.modal, Some(Modal::Confirm { kind: ConfirmKind::AiReview, .. })));
+    let shown = buffer_text(&mut app, 100, 24);
+    assert!(shown.contains("open original"), "{shown}");
+    send_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+    assert_eq!(app.editor.rel.as_deref(), Some("notes/hello.md"));
+    assert!(!app.editor.text().contains("UNIQUEAIOUT"));
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.ai.held.is_none());
+    assert!(app.modal.is_none());
 }
 
 #[test]

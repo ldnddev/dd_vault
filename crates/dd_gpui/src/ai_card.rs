@@ -1,6 +1,7 @@
 //! AI card state. The window paints it and applies inserts. No network in tests:
 //! `start_completion`'s scripted chunks bypass the provider.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -24,6 +25,9 @@ pub struct PendingAi {
     pub prompt: String,
     pub replace: Option<(usize, usize)>,
     pub request: Request,
+    pub vault: PathBuf,
+    pub note: String,
+    pub stamp: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +37,8 @@ pub struct NoteSnap {
     pub selection: Option<String>,
     pub replace: Option<(usize, usize)>,
     pub hops: Vec<(String, String)>,
+    pub vault: PathBuf,
+    pub stamp: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +62,9 @@ pub struct AiInsert {
     pub text: String,
     pub replace: Option<(usize, usize)>,
     pub rewrite: bool,
+    pub vault: PathBuf,
+    pub note: String,
+    pub stamp: u64,
 }
 
 #[derive(Debug)]
@@ -290,6 +299,9 @@ impl AiCard {
                 user,
                 model: self.settings.resolved_model(),
             },
+            vault: note.vault.clone(),
+            note: note.rel.clone(),
+            stamp: note.stamp,
         });
         AiPrepare::Confirm { message }
     }
@@ -461,14 +473,23 @@ impl AiCard {
             return AiPoll::Changed;
         }
         self.transcript.push(text.clone());
-        let (replace, rewrite) = match pending {
-            Some(pending) => (pending.replace, pending.task == Task::Rewrite),
-            None => (None, false),
+        let (replace, rewrite, vault, note, stamp) = match pending {
+            Some(pending) => (
+                pending.replace,
+                pending.task == Task::Rewrite,
+                pending.vault,
+                pending.note,
+                pending.stamp,
+            ),
+            None => (None, false, PathBuf::new(), String::new(), 0),
         };
         AiPoll::Insert(AiInsert {
             text,
             replace,
             rewrite,
+            vault,
+            note,
+            stamp,
         })
     }
 }
@@ -547,6 +568,8 @@ mod tests {
             selection: None,
             replace: None,
             hops: Vec::new(),
+            vault: PathBuf::from("/tmp/vault"),
+            stamp: dd_vault_core::text_stamp("Hello vault"),
         }
     }
 

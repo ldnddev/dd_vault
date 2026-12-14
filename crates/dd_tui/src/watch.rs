@@ -115,8 +115,10 @@ impl App {
         }
         if self.modal.is_none() {
             if let Some(rel) = self.pending_disk_prompt.take() {
-                self.prompt_disk_change(rel);
-                changed = true;
+                if let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) {
+                    self.on_open_file_changed(&root, &rel);
+                    changed = true;
+                }
             }
         }
         changed
@@ -173,9 +175,6 @@ impl App {
     }
 
     fn on_open_file_changed(&mut self, root: &Path, rel: &Path) {
-        if self.suppress_disk_prompt.as_ref().is_some_and(|s| s == rel) {
-            return;
-        }
         let inside = match dd_vault_core::confined_path(root, rel) {
             Ok(path) => path,
             Err(err) => {
@@ -184,10 +183,18 @@ impl App {
             }
         };
         if !inside.is_file() {
+            let stamp = String::new();
+            if self.saw_stamp(rel, &stamp) {
+                return;
+            }
             if self.editor.dirty {
                 self.prompt_disk_change(rel.to_path_buf());
             } else {
                 self.editor = dd_edit::Editor::empty();
+                self.disk_seen = Some(crate::app::DiskSeen {
+                    rel: rel.to_path_buf(),
+                    stamp,
+                });
                 self.push_toast(
                     ToastLevel::Warning,
                     format!("{} disappeared from disk", rel.display()),
@@ -195,14 +202,25 @@ impl App {
             }
             return;
         }
-        let disk = match dd_vault_core::read_vault_text(root, rel, 2_000_000) {
-            Ok(s) => s,
+        let disk = match dd_vault_core::read_vault_bytes(root, rel, 2_000_000) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 self.push_toast(ToastLevel::Warning, format!("Watch read failed: {err}"));
                 return;
             }
         };
-        if disk == self.editor.text() {
+        let stamp = dd_vault_core::content_stamp(&disk);
+        if self.saw_stamp(rel, &stamp) {
+            return;
+        }
+        let same = std::str::from_utf8(&disk)
+            .ok()
+            .is_some_and(|text| text == self.editor.text());
+        if same {
+            self.disk_seen = Some(crate::app::DiskSeen {
+                rel: rel.to_path_buf(),
+                stamp,
+            });
             return;
         }
         if self.editor.dirty {
@@ -210,8 +228,22 @@ impl App {
         } else if let Err(err) = self.editor.reload_from_disk() {
             self.push_toast(ToastLevel::Error, err.to_string());
         } else {
+            self.disk_seen = Some(crate::app::DiskSeen {
+                rel: rel.to_path_buf(),
+                stamp,
+            });
             self.push_toast(ToastLevel::Info, format!("Reloaded {}", rel.display()));
         }
+    }
+
+    fn saw_stamp(&self, rel: &Path, stamp: &str) -> bool {
+        self.disk_seen
+            .as_ref()
+            .is_some_and(|seen| seen.rel == rel && seen.stamp == stamp)
+    }
+
+    pub(crate) fn keep_disk_version(&mut self, rel: &Path) {
+        self.remember_disk(rel);
     }
 
     fn prompt_disk_change(&mut self, rel: PathBuf) {

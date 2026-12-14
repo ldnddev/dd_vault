@@ -201,6 +201,22 @@ impl App {
         if let ConfirmKind::ForgetVault { name, path } = &kind {
             let name = name.clone();
             let path = path.clone();
+            let was_open = self
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault.root.to_string_lossy() == path);
+            if was_open && self.editor.dirty {
+                self.modal = Some(Modal::Confirm {
+                    kind: ConfirmKind::Leave {
+                        next: crate::app::LeaveNext::ForgetVault { name, path },
+                    },
+                    message: format!(
+                        "{} has unsaved changes.",
+                        self.editor.rel.as_deref().unwrap_or("This note")
+                    ),
+                });
+                return;
+            }
             self.forget_vault(&path, &name);
             return;
         }
@@ -228,7 +244,6 @@ impl App {
                 self.modal = None;
                 self.editor.dirty = false;
                 match next {
-                    crate::app::DiscardNext::Quit => self.should_quit = true,
                     crate::app::DiscardNext::Navigate(to) => self.navigate_clean(to),
                 }
             }
@@ -237,7 +252,6 @@ impl App {
             }
             ConfirmKind::ReloadDisk { rel } => {
                 self.modal = None;
-                self.suppress_disk_prompt = None;
                 let opened = dd_vault_core::confined_path(&vault.root, &rel)
                     .ok()
                     .filter(|path| path.is_file());
@@ -253,6 +267,7 @@ impl App {
                     self.editor.path = Some(abs);
                     match self.editor.reload_from_disk() {
                         Ok(()) => {
+                            self.remember_disk(&rel);
                             self.push_toast(ToastLevel::Info, format!("Reloaded {}", rel.display()))
                         }
                         Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
@@ -261,12 +276,13 @@ impl App {
                     self.load_note(rel);
                 }
             }
+            ConfirmKind::ForgetVault { .. } => {}
+            ConfirmKind::Leave { .. }
+            | ConfirmKind::DiskConflict { .. }
+            | ConfirmKind::AiReview => {}
             ConfirmKind::AiSend => {
                 self.modal = None;
                 self.start_pending_ai();
-            }
-            ConfirmKind::ForgetVault { name, path } => {
-                self.forget_vault(&path, &name);
             }
         }
     }

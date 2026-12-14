@@ -24,11 +24,25 @@ pub enum AiSize {
 }
 
 #[derive(Clone, Debug)]
+pub struct AiAnchor {
+    pub vault: PathBuf,
+    pub note: Option<String>,
+    pub stamp: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeldAi {
+    pub text: String,
+    pub anchor: AiAnchor,
+}
+
+#[derive(Clone, Debug)]
 pub struct PendingAi {
     pub task: Task,
     pub prompt: String,
     pub replace: Option<(usize, usize)>,
     pub request: Request,
+    pub anchor: AiAnchor,
 }
 
 pub struct AiState {
@@ -43,6 +57,7 @@ pub struct AiState {
     pub settings: AiSettings,
     pub scripted: Option<Vec<String>>,
     pub pending: Option<PendingAi>,
+    pub held: Option<HeldAi>,
     pub area: Rect,
 }
 
@@ -60,6 +75,7 @@ impl Default for AiState {
             settings: AiSettings::default(),
             scripted: None,
             pending: None,
+            held: None,
             area: Rect::default(),
         }
     }
@@ -364,6 +380,15 @@ impl App {
                 user,
                 model: self.ai.settings.resolved_model(),
             },
+            anchor: AiAnchor {
+                vault: self
+                    .vault
+                    .as_ref()
+                    .map(|vault| vault.root.clone())
+                    .unwrap_or_default(),
+                note: self.editor.rel.clone(),
+                stamp: dd_vault_core::text_stamp(&note),
+            },
         };
         self.ai.pending = Some(pending);
         self.modal = Some(Modal::Confirm {
@@ -489,26 +514,44 @@ impl App {
         self.ai.cancel = None;
         let text = std::mem::take(&mut self.ai.stream);
         let pending = self.ai.pending.take();
-        if !text.is_empty() {
-            self.ai.transcript.push(text.clone());
-            if let Some(p) = pending {
-                match p.replace {
-                    Some((a, b)) if p.task == Task::Rewrite => {
-                        self.editor.replace_range(a, b, &text);
-                    }
-                    _ => {
-                        if !text.starts_with('\n') && self.editor.rel.is_some() {
-                            self.editor.insert_snippet(&format!("\n{text}"));
-                        } else {
-                            self.editor.insert_snippet(&text);
-                        }
-                    }
-                }
-            } else {
-                self.editor.insert_snippet(&text);
-            }
-            self.push_toast(ToastLevel::Success, "AI inserted");
+        if text.is_empty() {
+            return;
         }
+        self.ai.transcript.push(text.clone());
+        let Some(pending) = pending else {
+            return;
+        };
+        let current_vault = self.vault.as_ref().map(|vault| vault.root.as_path());
+        let current_note = self.editor.rel.as_deref();
+        let same = dd_vault_core::ai_targets_current(
+            &pending.anchor.vault,
+            pending.anchor.note.as_deref(),
+            pending.anchor.stamp,
+            current_vault,
+            current_note,
+            &self.editor.text(),
+        );
+        if !same {
+            self.ai.held = Some(HeldAi {
+                text,
+                anchor: pending.anchor,
+            });
+            self.show_ai_review();
+            return;
+        }
+        match pending.replace {
+            Some((start, end)) if pending.task == Task::Rewrite => {
+                self.editor.replace_range(start, end, &text);
+            }
+            _ => {
+                if !text.starts_with('\n') && self.editor.rel.is_some() {
+                    self.editor.insert_snippet(&format!("\n{text}"));
+                } else {
+                    self.editor.insert_snippet(&text);
+                }
+            }
+        }
+        self.push_toast(ToastLevel::Success, "AI inserted");
     }
 
     pub fn handle_ai_key(&mut self, k: crossterm::event::KeyEvent) {

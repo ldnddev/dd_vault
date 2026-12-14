@@ -14,7 +14,8 @@ use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
     ReindexReport, Session, TreeState, Vault, VaultConfig, confined_path, create_dir, create_file,
     delete_entry, ensure_daily, external_open_target, is_external_url, launch_default_app, link_at,
-    load_secret_patterns, middle_ellipsis, name_column_budget, parse_note, read_vault_text,
+    load_secret_patterns, middle_ellipsis, name_column_budget, parse_note, read_vault_bytes,
+    read_vault_text,
     rename_entry, status, today_ymd, tree_title_text, usable_credentials, validate_entry_name,
     wikilink_new_rel, write_vault_file,
 };
@@ -105,6 +106,10 @@ pub fn run(boot: Boot) {
             move |window, cx| {
                 let shell = cx.new(|cx| Shell::new(boot, cx));
                 shell.update(cx, |this, cx| this.focus.focus(window, cx));
+                let watched = shell.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    watched.update(cx, |this, cx| this.window_should_close(cx))
+                });
                 shell
             },
         )
@@ -124,7 +129,8 @@ struct OpenVault {
     index_rx: Option<mpsc::Receiver<Result<ReindexReport, String>>>,
     reindex_queued: bool,
     watch: Option<VaultWatch>,
-    suppress_disk: Option<PathBuf>,
+    /// Disk revision the open note last opened, saved, reloaded, or kept.
+    disk_seen: Option<(PathBuf, String)>,
     pending_disk: Option<PathBuf>,
     preview_visible: bool,
     preview_read: bool,
@@ -141,8 +147,19 @@ struct OpenVault {
     preview_split: u16,
 }
 
-enum Confirm {
+#[derive(Clone)]
+enum LeaveNext {
     Quit,
+    SwitchVault(String),
+    ForgetVault { name: String, path: String },
+    OpenOriginal { vault: String, note: String },
+}
+
+#[derive(Clone)]
+enum Confirm {
+    Leave { next: LeaveNext },
+    DiskConflict { rel: PathBuf },
+    AiReview,
     Navigate(NavigateTo),
     CreateNote {
         rel: PathBuf,
@@ -205,6 +222,12 @@ enum Overlay {
         title: String,
         message: String,
     },
+}
+
+struct HeldAi {
+    text: String,
+    vault: PathBuf,
+    note: String,
 }
 
 struct Drag {
@@ -292,6 +315,8 @@ pub struct Shell {
     git_rx: Option<mpsc::Receiver<Result<(String, GitOpResult), String>>>,
     busy_kind: Option<&'static str>,
     ai: AiCard,
+    held_ai: Option<HeldAi>,
+    restore_confirm: Option<Confirm>,
     toasts: Vec<chrome::Toast>,
     toast_seen: Option<String>,
     help: bool,
@@ -640,6 +665,8 @@ impl Shell {
             git_rx: None,
             busy_kind: None,
             ai,
+            held_ai: None,
+            restore_confirm: None,
             toasts,
             toast_seen: None,
             help: false,
@@ -1458,8 +1485,23 @@ impl Shell {
     }
 
     fn confirm_message(&self) -> Option<String> {
+        let note = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editor.rel.clone())
+            .unwrap_or_else(|| "This note".into());
         match self.confirm.as_ref() {
-            Some(Confirm::Quit) => Some("Discard unsaved changes and quit?".into()),
+            Some(Confirm::Leave { .. }) => Some(format!(
+                "{note} has unsaved changes.\n\ns save and continue    d discard    Esc cancel"
+            )),
+            Some(Confirm::DiskConflict { rel }) => Some(format!(
+                "{} changed on disk since you last saw it.\nYour unsaved edits are still here.\n\nc compare    s save a copy    r reload    Esc cancel",
+                rel.display()
+            )),
+            Some(Confirm::AiReview) => Some(
+                "The AI reply arrived after that note changed. It was not inserted.\n\no open original    c copy    Esc dismiss"
+                    .into(),
+            ),
             Some(Confirm::Navigate(to)) => Some(format!(
                 "Discard unsaved changes and open {}?",
                 to.rel.display()
@@ -1501,6 +1543,20 @@ impl Shell {
     }
 
     fn handle_press(&mut self, press: KeyPress<'_>, cx: &mut Context<Self>) -> Effect {
+        if matches!(global_key(press), GlobalKey::Quit)
+            && !matches!(
+                self.confirm,
+                Some(Confirm::Leave {
+                    next: LeaveNext::Quit
+                })
+            )
+        {
+            self.leader = Leader::None;
+            return self.request_quit(false);
+        }
+        if self.confirm.is_some() {
+            return self.handle_confirm(press);
+        }
         if press.control && !press.shift && eq_key(press.key, "v") {
             let block_image = self.help
                 || self.theme_open()
@@ -1625,6 +1681,12 @@ impl Shell {
     }
 
     fn handle_confirm(&mut self, press: KeyPress<'_>) -> Effect {
+        if matches!(
+            self.confirm,
+            Some(Confirm::Leave { .. } | Confirm::DiskConflict { .. } | Confirm::AiReview)
+        ) {
+            return self.handle_choice(press);
+        }
         let accept = matches!(press.key, "y" | "Y" | "enter" | "return")
             || matches!(press.key_char, Some("y" | "Y"));
         let cancel =
@@ -1635,11 +1697,7 @@ impl Shell {
         let confirm = self.confirm.take();
         if cancel {
             match confirm {
-                Some(Confirm::ReloadDisk { rel }) => {
-                    if let Some(open) = &mut self.open {
-                        open.suppress_disk = Some(rel);
-                    }
-                }
+                Some(Confirm::ReloadDisk { rel }) => self.keep_disk(&rel),
                 Some(Confirm::AiSend { .. }) => self.ai.cancel_consent(),
                 _ => {}
             }
@@ -1647,7 +1705,9 @@ impl Shell {
             return Effect::None;
         }
         let effect = match confirm {
-            Some(Confirm::Quit) => Effect::Quit,
+            Some(Confirm::Leave { .. } | Confirm::DiskConflict { .. } | Confirm::AiReview) => {
+                Effect::None
+            }
             Some(Confirm::Navigate(to)) => {
                 if let Some(open) = &mut self.open {
                     open.editor.dirty = false;
@@ -1664,7 +1724,18 @@ impl Shell {
                 Effect::None
             }
             Some(Confirm::ForgetVault { name, path }) => {
-                self.forget_vault(&path, &name);
+                let was_open = self
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.vault.root.to_string_lossy() == path);
+                let dirty = self.open.as_ref().is_some_and(|open| open.editor.dirty);
+                if was_open && dirty {
+                    self.confirm = Some(Confirm::Leave {
+                        next: LeaveNext::ForgetVault { name, path },
+                    });
+                } else {
+                    self.forget_vault(&path, &name);
+                }
                 Effect::None
             }
             Some(Confirm::Delete { rel }) => {
@@ -1679,6 +1750,265 @@ impl Shell {
         };
         self.flush_disk_prompt();
         effect
+    }
+
+    fn handle_choice(&mut self, press: KeyPress<'_>) -> Effect {
+        let letter = press
+            .key_char
+            .or(if press.key.chars().nth(1).is_none() {
+                Some(press.key)
+            } else {
+                None
+            })
+            .and_then(|text| text.chars().next())
+            .map(|ch| ch.to_ascii_lowercase());
+        let escape = press.key == "escape";
+        let confirm = self.confirm.clone();
+        match confirm {
+            Some(Confirm::Leave { next }) => match letter {
+                Some('s') => {
+                    if self.save() {
+                        self.finish_leave(next)
+                    } else {
+                        Effect::None
+                    }
+                }
+                Some('d') => self.discard_leave(next),
+                _ if escape || letter == Some('c') => self.cancel_leave(&next),
+                _ => Effect::None,
+            },
+            Some(Confirm::DiskConflict { rel }) => match letter {
+                Some('c') => {
+                    self.compare_disk(&rel);
+                    Effect::None
+                }
+                Some('s') => {
+                    self.save_conflict_copy(&rel);
+                    Effect::None
+                }
+                Some('r') => {
+                    self.confirm = None;
+                    self.accept_reload(rel);
+                    Effect::None
+                }
+                _ if escape => {
+                    self.confirm = None;
+                    Effect::None
+                }
+                _ => Effect::None,
+            },
+            Some(Confirm::AiReview) => match letter {
+                Some('o') => {
+                    self.open_ai_original();
+                    Effect::None
+                }
+                Some('c') => {
+                    self.copy_held_ai();
+                    Effect::None
+                }
+                _ if escape || letter == Some('d') => {
+                    self.held_ai = None;
+                    self.confirm = None;
+                    Effect::None
+                }
+                _ => Effect::None,
+            },
+            _ => Effect::None,
+        }
+    }
+
+    fn cancel_leave(&mut self, next: &LeaveNext) -> Effect {
+        self.confirm = None;
+        if matches!(next, LeaveNext::OpenOriginal { .. }) && self.held_ai.is_some() {
+            self.confirm = Some(Confirm::AiReview);
+        }
+        Effect::None
+    }
+
+    fn discard_leave(&mut self, next: LeaveNext) -> Effect {
+        match &next {
+            LeaveNext::Quit => {
+                if let Some(open) = &mut self.open {
+                    open.editor.dirty = false;
+                }
+                self.confirm = None;
+                Effect::Quit
+            }
+            LeaveNext::SwitchVault(path) => {
+                let path = path.clone();
+                match dd_vault_core::open(Path::new(&path)) {
+                    Ok(vault) => {
+                        self.confirm = None;
+                        self.install_vault(vault);
+                        Effect::None
+                    }
+                    Err(err) => {
+                        self.confirm = Some(Confirm::Leave { next });
+                        self.status = Some(err.to_string());
+                        Effect::None
+                    }
+                }
+            }
+            LeaveNext::ForgetVault { name, path } => {
+                if let Some(open) = &mut self.open {
+                    open.editor.dirty = false;
+                }
+                let name = name.clone();
+                let path = path.clone();
+                self.confirm = None;
+                self.forget_vault(&path, &name);
+                Effect::None
+            }
+            LeaveNext::OpenOriginal { vault, note } => {
+                if let Some(open) = &mut self.open {
+                    open.editor.dirty = false;
+                }
+                let vault = vault.clone();
+                let note = note.clone();
+                self.confirm = None;
+                self.finish_open_original(&vault, &note);
+                Effect::None
+            }
+        }
+    }
+
+    fn finish_leave(&mut self, next: LeaveNext) -> Effect {
+        match next {
+            LeaveNext::Quit => {
+                self.confirm = None;
+                Effect::Quit
+            }
+            LeaveNext::SwitchVault(path) => {
+                self.confirm = None;
+                match dd_vault_core::open(Path::new(&path)) {
+                    Ok(vault) => self.install_vault(vault),
+                    Err(err) => self.status = Some(err.to_string()),
+                }
+                Effect::None
+            }
+            LeaveNext::ForgetVault { name, path } => {
+                self.confirm = None;
+                self.forget_vault(&path, &name);
+                Effect::None
+            }
+            LeaveNext::OpenOriginal { vault, note } => {
+                self.confirm = None;
+                self.finish_open_original(&vault, &note);
+                Effect::None
+            }
+        }
+    }
+
+    fn install_vault(&mut self, vault: dd_vault_core::Vault) {
+        if let Err(err) = register(&self.paths, &vault) {
+            self.status = Some(err.to_string());
+        }
+        if let Ok(registry) = Registry::load(&self.paths) {
+            self.picker = registry.vaults.clone();
+            self.registry = registry;
+        }
+        self.notice = None;
+        self.overlay = None;
+        self.leader = Leader::None;
+        let (open, watch_status) = attach_vault(vault);
+        self.status = watch_status;
+        self.preview_cache = None;
+        self.open = Some(open);
+        self.queue_reindex();
+    }
+
+    fn disk_conflicts(&self, root: &Path, rel: &Path) -> bool {
+        let seen = self.open.as_ref().and_then(|open| {
+            open.disk_seen
+                .as_ref()
+                .filter(|(seen_rel, _)| seen_rel == rel)
+                .map(|(_, stamp)| stamp.clone())
+        });
+        match read_vault_bytes(root, rel, MAX_OPEN_BYTES) {
+            Ok(bytes) => {
+                dd_vault_core::classify_disk_save(
+                    &self
+                        .open
+                        .as_ref()
+                        .map(|open| open.editor.text())
+                        .unwrap_or_default(),
+                    Some(&bytes),
+                    seen.as_deref(),
+                ) == dd_vault_core::DiskSave::Conflict
+            }
+            Err(err) if dd_vault_core::is_missing(&err) => false,
+            Err(_) => true,
+        }
+    }
+
+    fn keep_disk(&mut self, rel: &Path) {
+        self.remember_disk(rel);
+    }
+
+    fn remember_disk(&mut self, rel: &Path) {
+        let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
+            return;
+        };
+        let stamp = match read_vault_bytes(&root, rel, MAX_OPEN_BYTES) {
+            Ok(bytes) => dd_vault_core::content_stamp(&bytes),
+            Err(err) if dd_vault_core::is_missing(&err) => String::new(),
+            Err(_) => "unreadable".into(),
+        };
+        if let Some(open) = &mut self.open {
+            open.disk_seen = Some((rel.to_path_buf(), stamp));
+        }
+    }
+
+    fn compare_disk(&mut self, rel: &Path) {
+        let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
+            return;
+        };
+        let editor = self
+            .open
+            .as_ref()
+            .map(|open| open.editor.text())
+            .unwrap_or_default();
+        let disk =
+            read_vault_text(&root, rel, MAX_OPEN_BYTES).unwrap_or_else(|_| "(file is gone)".into());
+        let diff = dd_vault_core::brief_diff(&editor, &disk, 40);
+        self.restore_confirm = Some(Confirm::DiskConflict {
+            rel: rel.to_path_buf(),
+        });
+        self.confirm = None;
+        self.overlay = Some(Overlay::Notice {
+            title: format!("Compare {}", rel.display()),
+            message: diff,
+        });
+    }
+
+    fn save_conflict_copy(&mut self, rel: &Path) {
+        let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
+            return;
+        };
+        let text = self
+            .open
+            .as_ref()
+            .map(|open| open.editor.text())
+            .unwrap_or_default();
+        for n in 1..100 {
+            let dest = dd_vault_core::copy_sibling(rel, n);
+            let occupied = confined_path(&root, &dest)
+                .ok()
+                .is_some_and(|path| path.exists());
+            if occupied {
+                continue;
+            }
+            match write_vault_file(&root, &dest, text.as_bytes()) {
+                Ok(_) => {
+                    self.confirm = None;
+                    self.status = Some(format!("Saved a copy at {}", dest.display()));
+                    self.refresh_git();
+                }
+                Err(err) => self.status = Some(format!("Save failed: {err}")),
+            }
+            return;
+        }
+        self.status = Some("Save failed: no free copy name".into());
     }
 
     fn handle_picker(&mut self, press: KeyPress<'_>) -> Effect {
@@ -1901,34 +2231,75 @@ impl Shell {
         }
     }
 
+    fn window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let dirty = self.open.as_ref().is_some_and(|open| open.editor.dirty);
+        if !dirty {
+            return true;
+        }
+        if !matches!(
+            self.confirm,
+            Some(Confirm::Leave {
+                next: LeaveNext::Quit
+            })
+        ) {
+            self.confirm = Some(Confirm::Leave {
+                next: LeaveNext::Quit,
+            });
+        }
+        cx.notify();
+        false
+    }
+
     fn request_quit(&mut self, force: bool) -> Effect {
         self.persist();
         let dirty = self.open.as_ref().is_some_and(|open| open.editor.dirty);
         if force || !dirty {
             return Effect::Quit;
         }
-        self.confirm = Some(Confirm::Quit);
+        self.confirm = Some(Confirm::Leave {
+            next: LeaveNext::Quit,
+        });
         Effect::None
     }
 
-    fn save(&mut self) {
-        let Some(open) = &mut self.open else {
-            return;
+    fn save(&mut self) -> bool {
+        let Some((root, rel, text)) = self.open.as_ref().map(|open| {
+            (
+                open.vault.root.clone(),
+                open.editor.rel.clone(),
+                open.editor.text(),
+            )
+        }) else {
+            return false;
         };
-        let Some(rel) = open.editor.rel.clone() else {
+        let Some(rel) = rel else {
             self.status = Some("No file name".into());
-            return;
+            return false;
         };
-        let text = open.editor.text();
-        match write_vault_file(&open.vault.root, Path::new(&rel), text.as_bytes()) {
+        let rel_path = PathBuf::from(&rel);
+        if self.disk_conflicts(&root, &rel_path) {
+            self.confirm = Some(Confirm::DiskConflict { rel: rel_path });
+            return false;
+        }
+        match write_vault_file(&root, Path::new(&rel), text.as_bytes()) {
             Ok(path) => {
-                open.editor.path = Some(path);
-                open.editor.mark_saved();
+                if let Some(open) = &mut self.open {
+                    open.editor.path = Some(path);
+                    open.editor.mark_saved();
+                    open.disk_seen = Some((
+                        rel_path,
+                        dd_vault_core::content_stamp(text.as_bytes()),
+                    ));
+                }
                 self.status = Some(format!("Saved {rel}"));
                 self.persist();
                 self.refresh_git();
+                true
             }
-            Err(err) => self.status = Some(err.to_string()),
+            Err(err) => {
+                self.status = Some(format!("Save failed: {err}"));
+                false
+            }
         }
     }
 
@@ -1981,6 +2352,11 @@ impl Shell {
             Ok(mut editor) => {
                 editor.follow_caret = true;
                 open.editor = editor;
+                let root = open.vault.root.clone();
+                open.disk_seen = Some((
+                    rel.clone(),
+                    disk_stamp(&root, &rel),
+                ));
                 open.tree.reveal(&rel);
                 self.focus_after_open();
                 self.confirm = None;
@@ -1991,10 +2367,26 @@ impl Shell {
     }
 
     fn open_picker_selection(&mut self) {
-        let Some(entry) = self.picker.get(self.picker_selected) else {
+        let Some(entry) = self.picker.get(self.picker_selected).cloned() else {
             self.notice = Some("No vaults yet. Run dd_vault-gui init <path>.".into());
             return;
         };
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.vault.root.to_string_lossy() == entry.path)
+        {
+            self.overlay = None;
+            self.confirm = None;
+            return;
+        }
+        if self.open.as_ref().is_some_and(|open| open.editor.dirty) {
+            self.overlay = None;
+            self.confirm = Some(Confirm::Leave {
+                next: LeaveNext::SwitchVault(entry.path),
+            });
+            return;
+        }
         let path = PathBuf::from(&entry.path);
         match dd_vault_core::open(&path) {
             Ok(vault) => {
@@ -3283,7 +3675,9 @@ impl Shell {
             return Effect::None;
         };
         match palette_action(item.id) {
-            PaletteAction::Save => self.save(),
+            PaletteAction::Save => {
+                self.save();
+            }
             PaletteAction::Quit => return self.request_quit(false),
             PaletteAction::Files => self.open_finder(FinderKind::Files),
             PaletteAction::Content => self.open_finder(FinderKind::Content),
@@ -3666,9 +4060,6 @@ impl Shell {
         let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
             return;
         };
-        if let Some(open) = &mut self.open {
-            open.suppress_disk = None;
-        }
         let inside = confined_path(&root, &rel)
             .ok()
             .filter(|path| path.is_file());
@@ -3689,7 +4080,10 @@ impl Shell {
                 open.editor.reload_from_disk()
             });
             self.status = match reloaded {
-                Some(Ok(())) => Some(format!("Reloaded {}", rel.display())),
+                Some(Ok(())) => {
+                    self.remember_disk(&rel);
+                    Some(format!("Reloaded {}", rel.display()))
+                }
                 Some(Err(err)) => Some(err.to_string()),
                 None => None,
             };
@@ -3780,14 +4174,6 @@ impl Shell {
     }
 
     fn on_open_file_changed(&mut self, rel: &Path) {
-        if self
-            .open
-            .as_ref()
-            .and_then(|open| open.suppress_disk.as_ref())
-            .is_some_and(|saved| saved == rel)
-        {
-            return;
-        }
         let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
             return;
         };
@@ -3799,26 +4185,36 @@ impl Shell {
             }
         };
         if !inside.is_file() {
+            if self.saw_stamp(rel, "") {
+                return;
+            }
             if self.open.as_ref().is_some_and(|open| open.editor.dirty) {
                 self.prompt_disk(rel.to_path_buf());
             } else if let Some(open) = &mut self.open {
                 open.editor = Editor::empty();
+                open.disk_seen = Some((rel.to_path_buf(), String::new()));
                 self.status = Some(format!("{} disappeared from disk", rel.display()));
             }
             return;
         }
-        let disk = match read_vault_text(&root, rel, MAX_OPEN_BYTES) {
-            Ok(text) => text,
+        let disk = match read_vault_bytes(&root, rel, MAX_OPEN_BYTES) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 self.status = Some(format!("Watch read failed: {err}"));
                 return;
             }
         };
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| disk == open.editor.text())
-        {
+        let stamp = dd_vault_core::content_stamp(&disk);
+        if self.saw_stamp(rel, &stamp) {
+            return;
+        }
+        let same = std::str::from_utf8(&disk)
+            .ok()
+            .is_some_and(|text| self.open.as_ref().is_some_and(|open| text == open.editor.text()));
+        if same {
+            if let Some(open) = &mut self.open {
+                open.disk_seen = Some((rel.to_path_buf(), stamp));
+            }
             return;
         }
         if self.open.as_ref().is_some_and(|open| open.editor.dirty) {
@@ -3830,10 +4226,21 @@ impl Shell {
             open.editor.reload_from_disk()
         });
         self.status = match reloaded {
-            Some(Ok(())) => Some(format!("Reloaded {}", rel.display())),
+            Some(Ok(())) => {
+                self.remember_disk(rel);
+                Some(format!("Reloaded {}", rel.display()))
+            }
             Some(Err(err)) => Some(err.to_string()),
             None => None,
         };
+    }
+
+    fn saw_stamp(&self, rel: &Path, stamp: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.disk_seen
+                .as_ref()
+                .is_some_and(|(seen_rel, seen)| seen_rel == rel && seen == stamp)
+        })
     }
 
     fn prompt_disk(&mut self, rel: PathBuf) {
@@ -3853,14 +4260,7 @@ impl Shell {
         let Some(rel) = self.open.as_mut().and_then(|open| open.pending_disk.take()) else {
             return false;
         };
-        let suppressed = self
-            .open
-            .as_ref()
-            .and_then(|open| open.suppress_disk.clone());
-        if suppressed.as_ref() == Some(&rel) {
-            return false;
-        }
-        self.confirm = Some(Confirm::ReloadDisk { rel });
+        self.on_open_file_changed(&rel);
         true
     }
 
@@ -4087,6 +4487,9 @@ impl Shell {
             || matches!(typed_char(press), Some('n' | 'y' | 'N' | 'Y'));
         if close {
             self.overlay = None;
+            if let Some(confirm) = self.restore_confirm.take() {
+                self.confirm = Some(confirm);
+            }
         }
     }
 
@@ -4621,15 +5024,20 @@ impl Shell {
                 selection: None,
                 replace: None,
                 hops,
+                vault: PathBuf::new(),
+                stamp: dd_vault_core::text_stamp(""),
             };
         };
+        let text = open.editor.text();
         NoteSnap {
             rel: open
                 .editor
                 .rel
                 .clone()
                 .unwrap_or_else(|| "(no note)".into()),
-            text: open.editor.text(),
+            vault: open.vault.root.clone(),
+            stamp: dd_vault_core::text_stamp(&text),
+            text,
             selection: open.editor.selected_text(),
             replace: open.editor.visual_highlight(),
             hops,
@@ -4698,6 +5106,26 @@ impl Shell {
     }
 
     fn apply_ai_insert(&mut self, insert: crate::ai_card::AiInsert) {
+        let same = self.open.as_ref().is_some_and(|open| {
+            dd_vault_core::ai_targets_current(
+                &insert.vault,
+                Some(insert.note.as_str()).filter(|note| *note != "(no note)"),
+                insert.stamp,
+                Some(open.vault.root.as_path()),
+                open.editor.rel.as_deref(),
+                &open.editor.text(),
+            )
+        });
+        if !same {
+            self.held_ai = Some(HeldAi {
+                text: insert.text,
+                vault: insert.vault,
+                note: insert.note,
+            });
+            self.confirm = Some(Confirm::AiReview);
+            self.status = Some("AI reply kept for review".into());
+            return;
+        }
         let Some(open) = &mut self.open else {
             return;
         };
@@ -4715,6 +5143,73 @@ impl Shell {
             }
         }
         self.status = Some("AI inserted".into());
+    }
+
+    fn open_ai_original(&mut self) {
+        let Some(held) = self.held_ai.as_ref() else {
+            return;
+        };
+        if held.note == "(no note)" || held.note.is_empty() {
+            self.status = Some("That reply was not tied to a note".into());
+            return;
+        }
+        let vault = held.vault.to_string_lossy().into_owned();
+        let note = held.note.clone();
+        let same_vault = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.vault.root.to_string_lossy() == vault);
+        let same_note = same_vault
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.editor.rel.as_deref() == Some(note.as_str()));
+        if same_note {
+            self.status = Some("This is the original note".into());
+            return;
+        }
+        if self.open.as_ref().is_some_and(|open| open.editor.dirty) {
+            self.confirm = Some(Confirm::Leave {
+                next: LeaveNext::OpenOriginal { vault, note },
+            });
+            return;
+        }
+        self.confirm = None;
+        self.finish_open_original(&vault, &note);
+    }
+
+    fn finish_open_original(&mut self, vault: &str, note: &str) {
+        let same = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.vault.root.to_string_lossy() == vault);
+        if !same && let Ok(opened) = dd_vault_core::open(Path::new(vault)) {
+            self.install_vault(opened);
+        }
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.vault.root.to_string_lossy() == vault)
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.editor.rel.as_deref() != Some(note))
+        {
+            self.load_note(PathBuf::from(note));
+        }
+        if self.held_ai.is_some() {
+            self.confirm = Some(Confirm::AiReview);
+        }
+    }
+
+    fn copy_held_ai(&mut self) {
+        let Some(text) = self.held_ai.as_ref().map(|held| held.text.clone()) else {
+            return;
+        };
+        match arboard::Clipboard::new().and_then(|mut clip| clip.set_text(text)) {
+            Ok(()) => self.status = Some("Copied the AI reply".into()),
+            Err(err) => self.status = Some(format!("Copy failed: {err}")),
+        }
     }
 
     fn theme_open(&self) -> bool {
@@ -7590,6 +8085,14 @@ fn is_end(press: KeyPress<'_>) -> bool {
     !press.control && (press.key == "end" || typed_char(press) == Some('G'))
 }
 
+fn disk_stamp(root: &Path, rel: &Path) -> String {
+    match read_vault_bytes(root, rel, MAX_OPEN_BYTES) {
+        Ok(bytes) => dd_vault_core::content_stamp(&bytes),
+        Err(err) if dd_vault_core::is_missing(&err) => String::new(),
+        Err(_) => "unreadable".into(),
+    }
+}
+
 fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
     let config = VaultConfig::load_for(&vault, None);
     let mut wrap = config.wrap;
@@ -7645,6 +8148,11 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
             focus_preview = false;
         }
     }
+    let disk_seen = editor.rel.as_ref().map(|rel| {
+        let rel_path = PathBuf::from(rel);
+        let stamp = disk_stamp(&vault.root, &rel_path);
+        (rel_path, stamp)
+    });
     let (watch, mut status) = match VaultWatch::start(&vault.root) {
         Ok(watch) => (Some(watch), None),
         Err(err) => (None, Some(format!("File watch unavailable: {err}"))),
@@ -7679,7 +8187,7 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
             index_rx: None,
             reindex_queued: false,
             watch,
-            suppress_disk: None,
+            disk_seen,
             pending_disk: None,
             preview_visible,
             preview_read: false,

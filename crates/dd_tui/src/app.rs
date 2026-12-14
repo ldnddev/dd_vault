@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -154,11 +154,39 @@ pub enum ConfirmKind {
         rel: PathBuf,
         heading: Option<String>,
     },
+    /// Save and continue, discard, or cancel before leaving a modified note.
+    Leave {
+        next: LeaveNext,
+    },
+    /// The file on disk is a revision this editor has not acknowledged.
+    DiskConflict {
+        rel: PathBuf,
+    },
+    /// A finished AI reply no longer matches the note that requested it.
+    AiReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaveNext {
+    Quit,
+    SwitchVault(String),
+    ForgetVault { name: String, path: String },
+    OpenOriginal { vault: String, note: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSeen {
+    pub rel: PathBuf,
+    pub stamp: String,
+}
+
+fn leave_message(editor: &Editor) -> String {
+    let name = editor.rel.as_deref().unwrap_or("This note");
+    format!("{name} has unsaved changes.")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscardNext {
-    Quit,
     Navigate(NavigateTo),
 }
 
@@ -286,8 +314,13 @@ pub struct App {
     pub watch: Option<crate::watch::VaultWatch>,
     pub reindex_queued: bool,
     pub quiet_reindex: bool,
-    pub suppress_disk_prompt: Option<PathBuf>,
+    /// Disk revision the open note last opened, saved, reloaded, or kept.
+    pub disk_seen: Option<DiskSeen>,
     pub pending_disk_prompt: Option<PathBuf>,
+    /// Notice opened from a conflict. Esc returns to that conflict.
+    pub restore_modal: Option<Box<Modal>>,
+    /// Preview pane was drawn on the last frame. Tab skips it when false.
+    pub preview_room: bool,
     pub git: GitStatus,
     pub git_rx: Option<mpsc::Receiver<Result<(String, GitOpResult), String>>>,
     pub busy_kind: Option<&'static str>,
@@ -461,8 +494,10 @@ impl App {
             watch: None,
             reindex_queued: false,
             quiet_reindex: false,
-            suppress_disk_prompt: None,
+            disk_seen: None,
             pending_disk_prompt: None,
+            restore_modal: None,
+            preview_room: true,
             git: GitStatus::default(),
             git_rx: None,
             busy_kind: None,
@@ -553,8 +588,9 @@ impl App {
         }
         self.reindex_queued = false;
         self.quiet_reindex = false;
-        self.suppress_disk_prompt = None;
+        self.disk_seen = None;
         self.pending_disk_prompt = None;
+        self.restore_modal = None;
         self.preview_cache = None;
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.vault = Some(vault);
@@ -660,6 +696,8 @@ impl App {
         self.preview_scroll = 0;
         self.preview_cache = None;
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.disk_seen = None;
+        self.restore_modal = None;
     }
 
     pub fn activate_picker_selection(&mut self) {
@@ -669,7 +707,28 @@ impl App {
         let Some(entry) = self.registry.vaults.get(selected).cloned() else {
             return;
         };
-        match open(std::path::Path::new(&entry.path)) {
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| vault.root.to_string_lossy() == entry.path)
+        {
+            self.modal = None;
+            return;
+        }
+        if self.editor.dirty {
+            self.modal = Some(Modal::Confirm {
+                kind: ConfirmKind::Leave {
+                    next: LeaveNext::SwitchVault(entry.path),
+                },
+                message: leave_message(&self.editor),
+            });
+            return;
+        }
+        self.open_registered(&entry.path);
+    }
+
+    pub fn open_registered(&mut self, path: &str) {
+        match open(std::path::Path::new(path)) {
             Ok(vault) => self.set_open_vault(vault),
             Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
         }
@@ -740,6 +799,7 @@ impl App {
         match Editor::open(abs, rel.to_string_lossy().into_owned()) {
             Ok(ed) => {
                 self.editor = ed;
+                self.remember_disk(&rel);
                 if self.preview_read {
                     self.preview_scroll = 0;
                     self.preview_row = 0;
@@ -752,29 +812,79 @@ impl App {
         }
     }
 
-    pub fn save_note(&mut self) {
+    pub fn save_note(&mut self) -> bool {
         let Some(vault) = &self.vault else {
             self.push_toast(ToastLevel::Error, "No vault open");
-            return;
+            return false;
         };
         let Some(rel) = self.editor.rel.clone() else {
             self.push_toast(ToastLevel::Error, "No file name");
-            return;
+            return false;
         };
+        let root = vault.root.clone();
+        let rel_path = PathBuf::from(&rel);
+        if self.disk_conflicts(&root, &rel_path) {
+            self.modal = Some(Modal::Confirm {
+                kind: ConfirmKind::DiskConflict {
+                    rel: rel_path.clone(),
+                },
+                message: format!(
+                    "{rel} changed on disk since you last saw it.\nYour unsaved edits are still here."
+                ),
+            });
+            return false;
+        }
         let text = self.editor.text();
-        match dd_vault_core::write_vault_file(
-            &vault.root,
-            std::path::Path::new(&rel),
-            text.as_bytes(),
-        ) {
+        match dd_vault_core::write_vault_file(&root, &rel_path, text.as_bytes()) {
             Ok(path) => {
                 self.editor.path = Some(path);
                 self.editor.mark_saved();
+                self.disk_seen = Some(DiskSeen {
+                    rel: rel_path,
+                    stamp: dd_vault_core::content_stamp(text.as_bytes()),
+                });
                 self.push_toast(ToastLevel::Success, format!("Saved {rel}"));
                 self.refresh_git();
+                true
             }
-            Err(err) => self.push_toast(ToastLevel::Error, err.to_string()),
+            Err(err) => {
+                self.push_toast(ToastLevel::Error, format!("Save failed: {err}"));
+                false
+            }
         }
+    }
+
+    fn disk_conflicts(&self, root: &Path, rel: &Path) -> bool {
+        use dd_vault_core::DiskSave;
+        let seen = self
+            .disk_seen
+            .as_ref()
+            .filter(|seen| seen.rel == rel)
+            .map(|seen| seen.stamp.as_str());
+        match dd_vault_core::read_vault_bytes(root, rel, 2_000_000) {
+            Ok(bytes) => {
+                dd_vault_core::classify_disk_save(&self.editor.text(), Some(&bytes), seen)
+                    == DiskSave::Conflict
+            }
+            Err(err) if dd_vault_core::is_missing(&err) => false,
+            Err(_) => true,
+        }
+    }
+
+    pub fn remember_disk(&mut self, rel: &Path) {
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            self.disk_seen = None;
+            return;
+        };
+        let stamp = match dd_vault_core::read_vault_bytes(&root, rel, 2_000_000) {
+            Ok(bytes) => dd_vault_core::content_stamp(&bytes),
+            Err(err) if dd_vault_core::is_missing(&err) => String::new(),
+            Err(_) => "unreadable".into(),
+        };
+        self.disk_seen = Some(DiskSeen {
+            rel: rel.to_path_buf(),
+            stamp,
+        });
     }
 
     pub fn request_quit(&mut self, force: bool) {
@@ -784,11 +894,244 @@ impl App {
             return;
         }
         self.modal = Some(Modal::Confirm {
-            kind: ConfirmKind::Discard {
-                next: DiscardNext::Quit,
+            kind: ConfirmKind::Leave {
+                next: LeaveNext::Quit,
             },
-            message: "Discard unsaved changes and quit?".into(),
+            message: leave_message(&self.editor),
         });
+    }
+
+    pub fn leave_save(&mut self) {
+        let Some(next) = self.take_leave() else {
+            return;
+        };
+        if !self.save_note() {
+            return;
+        }
+        self.finish_leave(next);
+    }
+
+    pub fn leave_discard(&mut self) {
+        let Some(next) = self.take_leave() else {
+            return;
+        };
+        match &next {
+            LeaveNext::Quit => {
+                self.editor.dirty = false;
+                self.modal = None;
+                self.should_quit = true;
+            }
+            LeaveNext::SwitchVault(path) => {
+                let path = path.clone();
+                match open(std::path::Path::new(&path)) {
+                    Ok(vault) => {
+                        self.modal = None;
+                        self.set_open_vault(vault);
+                    }
+                    Err(err) => {
+                        self.modal = Some(Modal::Confirm {
+                            kind: ConfirmKind::Leave { next },
+                            message: leave_message(&self.editor),
+                        });
+                        self.push_toast(ToastLevel::Error, err.to_string());
+                    }
+                }
+            }
+            LeaveNext::ForgetVault { name, path } => {
+                let name = name.clone();
+                let path = path.clone();
+                self.editor.dirty = false;
+                self.modal = None;
+                self.forget_vault(&path, &name);
+            }
+            LeaveNext::OpenOriginal { vault, note } => {
+                let vault = vault.clone();
+                let note = note.clone();
+                self.editor.dirty = false;
+                self.modal = None;
+                self.finish_open_original(&vault, &note);
+            }
+        }
+    }
+
+    pub fn leave_cancel(&mut self) {
+        let review = matches!(
+            self.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::Leave {
+                    next: LeaveNext::OpenOriginal { .. },
+                },
+                ..
+            })
+        );
+        self.modal = None;
+        if review && self.ai.held.is_some() {
+            self.show_ai_review();
+        }
+    }
+
+    fn take_leave(&mut self) -> Option<LeaveNext> {
+        match self.modal.clone() {
+            Some(Modal::Confirm {
+                kind: ConfirmKind::Leave { next },
+                ..
+            }) => Some(next),
+            _ => None,
+        }
+    }
+
+    fn finish_leave(&mut self, next: LeaveNext) {
+        match next {
+            LeaveNext::Quit => {
+                self.modal = None;
+                self.should_quit = true;
+            }
+            LeaveNext::SwitchVault(path) => {
+                self.modal = None;
+                self.open_registered(&path);
+            }
+            LeaveNext::ForgetVault { name, path } => {
+                self.modal = None;
+                self.forget_vault(&path, &name);
+            }
+            LeaveNext::OpenOriginal { vault, note } => {
+                self.modal = None;
+                self.finish_open_original(&vault, &note);
+            }
+        }
+    }
+
+    fn finish_open_original(&mut self, vault: &str, note: &str) {
+        let same = self
+            .vault
+            .as_ref()
+            .is_some_and(|open| open.root.to_string_lossy() == vault);
+        if !same {
+            self.open_registered(vault);
+        }
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|open| open.root.to_string_lossy() == vault)
+            && self.editor.rel.as_deref() != Some(note)
+        {
+            self.load_note(PathBuf::from(note));
+        }
+        if self.ai.held.is_some() {
+            self.show_ai_review();
+        }
+    }
+
+    pub fn show_ai_review(&mut self) {
+        let Some(held) = &self.ai.held else {
+            return;
+        };
+        let note = held
+            .anchor
+            .note
+            .as_deref()
+            .unwrap_or("the note that requested it");
+        self.modal = Some(Modal::Confirm {
+            kind: ConfirmKind::AiReview,
+            message: format!(
+                "The AI reply for {note} arrived after that note changed.\nIt was not inserted."
+            ),
+        });
+    }
+
+    pub fn compare_disk(&mut self, rel: &Path) {
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            return;
+        };
+        let disk = dd_vault_core::read_vault_text(&root, rel, 2_000_000)
+            .unwrap_or_else(|_| "(file is gone)".into());
+        let diff = dd_vault_core::brief_diff(&self.editor.text(), &disk, 40);
+        self.restore_modal = Some(Box::new(Modal::Confirm {
+            kind: ConfirmKind::DiskConflict {
+                rel: rel.to_path_buf(),
+            },
+            message: format!(
+                "{} changed on disk since you last saw it.\nYour unsaved edits are still here.",
+                rel.display()
+            ),
+        }));
+        self.modal = Some(Modal::Notice {
+            title: format!("Compare {}", rel.display()),
+            message: diff,
+        });
+    }
+
+    pub fn save_conflict_copy(&mut self, rel: &Path) {
+        let Some(root) = self.vault.as_ref().map(|vault| vault.root.clone()) else {
+            return;
+        };
+        let text = self.editor.text();
+        for n in 1..100 {
+            let dest = dd_vault_core::copy_sibling(rel, n);
+            let occupied = dd_vault_core::confined_path(&root, &dest)
+                .ok()
+                .is_some_and(|path| path.exists());
+            if occupied {
+                continue;
+            }
+            match dd_vault_core::write_vault_file(&root, &dest, text.as_bytes()) {
+                Ok(_) => {
+                    self.modal = None;
+                    self.push_toast(
+                        ToastLevel::Success,
+                        format!("Saved a copy at {}", dest.display()),
+                    );
+                    self.refresh_git();
+                }
+                Err(err) => self.push_toast(ToastLevel::Error, format!("Save failed: {err}")),
+            }
+            return;
+        }
+        self.push_toast(ToastLevel::Error, "Save failed: no free copy name");
+    }
+
+    pub fn open_ai_original(&mut self) {
+        let Some(held) = self.ai.held.clone() else {
+            return;
+        };
+        let Some(note) = held.anchor.note.clone() else {
+            self.push_toast(ToastLevel::Info, "That reply was not tied to a note");
+            return;
+        };
+        let vault = held.anchor.vault.to_string_lossy().into_owned();
+        let same_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|open| open.root.to_string_lossy() == vault);
+        let same_note = same_vault && self.editor.rel.as_deref() == Some(note.as_str());
+        if same_note {
+            self.push_toast(ToastLevel::Info, "This is the original note");
+            return;
+        }
+        if self.editor.dirty {
+            self.modal = Some(Modal::Confirm {
+                kind: ConfirmKind::Leave {
+                    next: LeaveNext::OpenOriginal { vault, note },
+                },
+                message: leave_message(&self.editor),
+            });
+            return;
+        }
+        self.modal = None;
+        self.finish_open_original(&vault, &note);
+    }
+
+    pub fn copy_held_ai(&mut self) {
+        let Some(text) = self.ai.held.as_ref().map(|held| held.text.clone()) else {
+            return;
+        };
+        self.copy_text_to_clipboard(&text);
+        self.push_toast(ToastLevel::Info, "Copied the AI reply");
+    }
+
+    pub fn dismiss_held_ai(&mut self) {
+        self.ai.held = None;
+        self.modal = None;
     }
 
     pub fn open_file(&mut self, rel: PathBuf) {
@@ -798,7 +1141,9 @@ impl App {
     pub fn apply_editor_action(&mut self, action: Action) {
         match action {
             Action::None => {}
-            Action::Save => self.save_note(),
+            Action::Save => {
+                self.save_note();
+            }
             Action::Quit => self.request_quit(false),
             Action::QuitForce => self.request_quit(true),
             Action::SaveQuit => {
@@ -1077,9 +1422,10 @@ impl App {
     }
 
     pub fn cycle_pane(&mut self) {
+        let preview = self.preview_room && self.preview_layout_visible();
         self.pane = match self.pane {
             Pane::Tree => Pane::Editor,
-            Pane::Editor if self.preview_layout_visible() => Pane::Preview,
+            Pane::Editor if preview => Pane::Preview,
             Pane::Editor => {
                 if self.tree_layout_visible() {
                     Pane::Tree

@@ -112,8 +112,8 @@ impl ViewTick {
             }) => (*selected, query.len(), items.len(), 2),
             Some(Modal::VaultPicker { selected }) => (*selected, 0, 0, 3),
             Some(Modal::Prompt { draft, .. }) => (0, draft.len(), 0, 4),
-            Some(Modal::Confirm { .. }) => (0, 0, 0, 5),
-            Some(Modal::Notice { .. }) => (0, 0, 0, 6),
+            Some(Modal::Confirm { kind, message }) => (confirm_tag(kind), message.len(), 0, 5),
+            Some(Modal::Notice { message, .. }) => (0, message.len(), 0, 6),
             None => (0, 0, 0, 0),
         };
         let modal_cursor = match &app.modal {
@@ -241,6 +241,9 @@ fn dispatch_event(app: &mut App, evt: Event) -> Result<()> {
 fn handle_help(app: &mut App, evt: Event) -> Result<()> {
     match evt {
         Event::Key(k) => match k.code {
+            KeyCode::Char('q') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.request_quit(false);
+            }
             KeyCode::F(1) | KeyCode::Esc => {
                 app.show_help = false;
                 app.help_scroll = 0;
@@ -281,7 +284,12 @@ fn handle_theme(app: &mut App, evt: Event) -> Result<()> {
     }
     match evt {
         Event::Key(k) => {
-            if k.code == KeyCode::F(1) {
+            if k.code == KeyCode::Char('q') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                app.request_quit(false);
+                if app.modal.is_some() {
+                    app.settings_modal = true;
+                }
+            } else if k.code == KeyCode::F(1) {
                 close_theme(app, true);
             } else if k.code == KeyCode::PageDown {
                 scroll_settings(app, 10);
@@ -367,7 +375,11 @@ fn handle_modal(app: &mut App, evt: Event) -> Result<()> {
     } else if matches!(app.modal, Some(Modal::Notice { .. }))
         && matches!(k.code, KeyCode::Esc | KeyCode::Enter)
     {
-        app.modal = None;
+        if let Some(previous) = app.restore_modal.take() {
+            app.modal = Some(*previous);
+        } else {
+            app.modal = None;
+        }
     }
     Ok(())
 }
@@ -480,20 +492,61 @@ fn finder_move(app: &mut App, delta: i32) {
     }
 }
 
+fn confirm_tag(kind: &ConfirmKind) -> usize {
+    match kind {
+        ConfirmKind::Delete { .. } => 1,
+        ConfirmKind::Discard { .. } => 2,
+        ConfirmKind::ReloadDisk { .. } => 3,
+        ConfirmKind::AiSend => 4,
+        ConfirmKind::ForgetVault { .. } => 5,
+        ConfirmKind::CreateNote { .. } => 6,
+        ConfirmKind::Leave { .. } => 7,
+        ConfirmKind::DiskConflict { .. } => 8,
+        ConfirmKind::AiReview => 9,
+    }
+}
+
 fn handle_confirm_key(app: &mut App, k: KeyEvent) {
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-            if let Some(Modal::Confirm {
-                kind: ConfirmKind::ReloadDisk { rel },
-                ..
-            }) = &app.modal
-            {
-                app.suppress_disk_prompt = Some(rel.clone());
+    let kind = match &app.modal {
+        Some(Modal::Confirm { kind, .. }) => kind.clone(),
+        _ => return,
+    };
+    match kind {
+        ConfirmKind::Leave { .. } => match k.code {
+            KeyCode::Char('s') | KeyCode::Char('S') => app.leave_save(),
+            KeyCode::Char('d') | KeyCode::Char('D') => app.leave_discard(),
+            KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => app.leave_cancel(),
+            _ => {}
+        },
+        ConfirmKind::DiskConflict { rel } => match k.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => app.compare_disk(&rel),
+            KeyCode::Char('s') | KeyCode::Char('S') => app.save_conflict_copy(&rel),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                app.modal = Some(Modal::Confirm {
+                    kind: ConfirmKind::ReloadDisk { rel },
+                    message: String::new(),
+                });
+                app.confirm_action();
             }
-            app.modal = None;
-        }
-        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_action(),
-        _ => {}
+            KeyCode::Esc => app.modal = None,
+            _ => {}
+        },
+        ConfirmKind::AiReview => match k.code {
+            KeyCode::Char('o') | KeyCode::Char('O') => app.open_ai_original(),
+            KeyCode::Char('c') | KeyCode::Char('C') => app.copy_held_ai(),
+            KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('D') => app.dismiss_held_ai(),
+            _ => {}
+        },
+        _ => match k.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                if let ConfirmKind::ReloadDisk { rel } = &kind {
+                    app.keep_disk_version(rel);
+                }
+                app.modal = None;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_action(),
+            _ => {}
+        },
     }
 }
 

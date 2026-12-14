@@ -219,7 +219,9 @@ impl App {
         };
         self.modal = None;
         match item.id {
-            "save" => self.save_note(),
+            "save" => {
+                self.save_note();
+            }
             "quit" => self.request_quit(false),
             "help" => self.show_settings_help(),
             "theme" => self.open_theme_ui(),

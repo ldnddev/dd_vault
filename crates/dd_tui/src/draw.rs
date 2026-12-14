@@ -36,6 +36,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_busy_footer(frame, app, root[2]);
     }
 
+    if app.show_theme {
+        render_settings(frame, app, root[1]);
+    }
+
     if matches!(app.modal, Some(Modal::VaultPicker { .. })) {
         render_vault_picker(frame, app);
     } else if matches!(app.modal, Some(Modal::Prompt { .. })) {
@@ -48,10 +52,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_notice(frame, app);
     } else if matches!(app.modal, Some(Modal::Palette { .. })) {
         render_palette(frame, app);
-    }
-
-    if app.show_theme {
-        render_settings(frame, app, root[1]);
     }
 
     let lift = if !app.ai_layout_visible() {
@@ -260,16 +260,16 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
         right = area;
     }
     let ai_full = app.ai.size == crate::ai::AiSize::Full && app.ai_layout_visible();
+    let preview_rows = if app.preview_read {
+        None
+    } else if app.preview_layout_visible() && right.width > 0 {
+        dd_vault_core::preview_split_rows(right.height, app.preview_split)
+    } else {
+        None
+    };
     if app.preview_read {
         // `preview_area` already fills the body.
-    } else if app.preview_layout_visible() && right.height >= 10 && right.width > 0 {
-        let auto = (right.height * 2 / 5).clamp(6, right.height.saturating_sub(5));
-        let max_h = right.height.saturating_sub(4).max(4);
-        let prev_h = if app.preview_split > 0 {
-            app.preview_split.clamp(4, max_h)
-        } else {
-            auto.min(max_h)
-        };
+    } else if let Some(prev_h) = preview_rows {
         let cols = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(prev_h)])
@@ -279,6 +279,10 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         app.editor_area = right;
         app.preview_area = Rect::default();
+    }
+    app.preview_room = app.preview_area.height > 0;
+    if app.pane == Pane::Preview && !app.preview_room {
+        app.pane = Pane::Editor;
     }
     let tree_border = if app.pane == Pane::Tree {
         app.theme.border_active
@@ -1802,6 +1806,24 @@ fn render_notice(frame: &mut Frame, app: &App) {
     frame.render_widget(body, inner);
 }
 
+fn confirm_hint(app: &App) -> &'static str {
+    match &app.modal {
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::Leave { .. },
+            ..
+        }) => "s save and continue    d discard    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::DiskConflict { .. },
+            ..
+        }) => "c compare    s save a copy    r reload    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::AiReview,
+            ..
+        }) => "o open original    c copy    Esc dismiss",
+        _ => "y confirm    n / Esc cancel",
+    }
+}
+
 fn render_confirm(frame: &mut Frame, app: &App) {
     let Some(Modal::Confirm { message, .. }) = &app.modal else {
         return;
@@ -1813,10 +1835,27 @@ fn render_confirm(frame: &mut Frame, app: &App) {
             ..
         })
     );
-    let area = if tall {
-        centered_rect(70, 50, frame.area())
-    } else {
-        centered_rect(60, 25, frame.area())
+    let screen = frame.area();
+    let inner_w = screen.width.saturating_sub(8).clamp(24, if tall { 78 } else { 68 });
+    let wrap_at = inner_w as usize;
+    let mut body = 0u16;
+    for line in message.lines() {
+        let len = line.chars().count();
+        let rows = if len == 0 {
+            1
+        } else {
+            len.div_ceil(wrap_at.max(1)) as u16
+        };
+        body = body.saturating_add(rows.max(1));
+    }
+    body = body.saturating_add(2);
+    let height = (body + 2).clamp(6, screen.height.saturating_sub(1).max(6));
+    let width = (inner_w + 2).min(screen.width.max(1));
+    let area = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
     };
     frame.render_widget(Clear, area);
     let block = Block::default()
@@ -1835,10 +1874,11 @@ fn render_confirm(frame: &mut Frame, app: &App) {
         );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let hint = confirm_hint(app);
     let mut lines: Vec<Line> = message.lines().map(|l| Line::from(l.to_string())).collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "y confirm   n / Esc cancel",
+        hint,
         Style::default().fg(app.theme.text_secondary),
     )));
     let body = Paragraph::new(lines).wrap(Wrap { trim: false });

@@ -5,6 +5,7 @@ mod daily;
 mod error;
 mod fs_ops;
 mod git;
+mod guard;
 mod index;
 mod jump;
 mod open_ext;
@@ -29,6 +30,10 @@ pub use fs_ops::{
 pub use git::{
     commit, load_secret_patterns, pull, push, status, usable_credentials, GitCtx, GitOpResult,
     GitState, GitStatus, BUILTIN_SECRET_NEEDLES,
+};
+pub use guard::{
+    ai_targets_current, brief_diff, classify_disk_save, content_stamp, copy_sibling, is_missing,
+    preview_split_rows, text_stamp, DiskSave,
 };
 pub use index::{FileHit, Index};
 pub use jump::{Jump, JumpList};
