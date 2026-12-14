@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use ldnddev_theme::{Rgb, readable_on};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -31,7 +32,14 @@ fn syntect() -> &'static Syntect {
 }
 
 /// Highlight one display row. The ranges cover `line` with no gaps.
-pub fn highlight_line(line: &str) -> Vec<PaintSpan> {
+///
+/// Prose uses `foreground`. Other syntax colors are mixed toward it until
+/// they reach 4.5:1 against `background`.
+pub fn highlight_line(
+    line: &str,
+    foreground: (u8, u8, u8),
+    background: (u8, u8, u8),
+) -> Vec<PaintSpan> {
     if line.is_empty() {
         return Vec::new();
     }
@@ -46,13 +54,17 @@ pub fn highlight_line(line: &str) -> Vec<PaintSpan> {
         .get("base16-ocean.dark")
         .or_else(|| st.themes.themes.values().next())
     else {
-        return vec![plain(0..line.len())];
+        return vec![plain(0..line.len(), foreground)];
     };
+    let default_fg = theme
+        .settings
+        .foreground
+        .map(|color| (color.r, color.g, color.b));
     let mut highlighter = HighlightLines::new(syntax, theme);
     let with_nl = format!("{line}\n");
     let ranges = match highlighter.highlight_line(&with_nl, &st.syntaxes) {
         Ok(ranges) => ranges,
-        Err(_) => return vec![plain(0..line.len())],
+        Err(_) => return vec![plain(0..line.len(), foreground)],
     };
     let mut spans = Vec::new();
     let mut at = 0usize;
@@ -63,11 +75,17 @@ pub fn highlight_line(line: &str) -> Vec<PaintSpan> {
         }
         let end = at + text.len();
         if end > line.len() || &line[at..end] != text {
-            return vec![plain(0..line.len())];
+            return vec![plain(0..line.len(), foreground)];
         }
+        let fg = (style.foreground.r, style.foreground.g, style.foreground.b);
+        let color = if default_fg == Some(fg) {
+            foreground
+        } else {
+            tuned_syntax(fg, foreground, background)
+        };
         spans.push(PaintSpan {
             bytes: at..end,
-            color: (style.foreground.r, style.foreground.g, style.foreground.b),
+            color,
             bold: style.font_style.contains(FontStyle::BOLD),
             italic: style.font_style.contains(FontStyle::ITALIC),
             underline: style.font_style.contains(FontStyle::UNDERLINE),
@@ -76,18 +94,31 @@ pub fn highlight_line(line: &str) -> Vec<PaintSpan> {
         at = end;
     }
     if at < line.len() {
-        spans.push(plain(at..line.len()));
+        spans.push(plain(at..line.len(), foreground));
     }
     if spans.is_empty() {
-        spans.push(plain(0..line.len()));
+        spans.push(plain(0..line.len(), foreground));
     }
     spans
 }
 
-fn plain(bytes: Range<usize>) -> PaintSpan {
+fn tuned_syntax(
+    color: (u8, u8, u8),
+    prose: (u8, u8, u8),
+    background: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let fixed = readable_on(
+        Rgb::new(color.0, color.1, color.2),
+        Rgb::new(prose.0, prose.1, prose.2),
+        Rgb::new(background.0, background.1, background.2),
+    );
+    (fixed.r, fixed.g, fixed.b)
+}
+
+fn plain(bytes: Range<usize>, color: (u8, u8, u8)) -> PaintSpan {
     PaintSpan {
         bytes,
-        color: (0xF5, 0xF6, 0xF7),
+        color,
         bold: false,
         italic: false,
         underline: false,
@@ -115,7 +146,7 @@ pub fn with_background(
         push_split(&mut out, span, bytes.clone(), background, color);
     }
     if out.is_empty() {
-        let mut span = plain(bytes.clone());
+        let mut span = plain(bytes.clone(), (0xF5, 0xF6, 0xF7));
         span.background = Some(background);
         if let Some(color) = color {
             span.color = color;
@@ -184,7 +215,7 @@ mod tests {
     #[test]
     fn highlight_spans_cover_the_line_without_gaps() {
         let line = "# Title and `code`";
-        let spans = highlight_line(line);
+        let spans = highlight_line(line, (0xF5, 0xF6, 0xF7), (0x2A, 0x2D, 0x31));
         assert!(!spans.is_empty());
         assert_eq!(spans.first().unwrap().bytes.start, 0);
         assert_eq!(spans.last().unwrap().bytes.end, line.len());
@@ -201,7 +232,7 @@ mod tests {
     #[test]
     fn background_splits_a_span_on_a_character() {
         let text = "hello";
-        let spans = vec![plain(0..text.len())];
+        let spans = vec![plain(0..text.len(), (0xF5, 0xF6, 0xF7))];
         let painted = with_background(text, &spans, 1..2, (1, 2, 3), Some((9, 9, 9)));
         assert_eq!(painted.len(), 3);
         assert_eq!(painted[1].bytes, 1..2);
@@ -209,5 +240,63 @@ mod tests {
         assert_eq!(painted[1].color, (9, 9, 9));
         assert_eq!(&text[painted[0].bytes.clone()], "h");
         assert_eq!(&text[painted[2].bytes.clone()], "llo");
+    }
+
+    #[test]
+    fn prose_links_and_code_stay_readable_on_light_and_dark_themes() {
+        use crate::colors::from_palette;
+        use ldnddev_theme::{Rgb, colors_from_str, contrast_ratio, map_palette};
+
+        fn parts(packed: u32) -> (u8, u8, u8) {
+            ((packed >> 16) as u8, (packed >> 8) as u8, packed as u8)
+        }
+        fn ratio(color: (u8, u8, u8), background: (u8, u8, u8)) -> f64 {
+            contrast_ratio(
+                Rgb::new(color.0, color.1, color.2),
+                Rgb::new(background.0, background.1, background.2),
+            )
+        }
+        fn load(slug: &str) -> crate::colors::GuiTheme {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ldnddev_theme/tests/fixtures/omarchy")
+                .join(slug)
+                .join("colors.toml");
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            from_palette(map_palette(&colors_from_str(&text).expect("colors")))
+        }
+        let sample = "See [docs](https://example.com) and `code`.";
+        let themes = [
+            load("white"),
+            load("catppuccin-latte"),
+            load("tokyo-night"),
+        ];
+        for theme in &themes {
+            let foreground = parts(theme.text_primary);
+            let background = parts(theme.body_background);
+            for line in ["Ordinary sentence.", sample] {
+                let spans = highlight_line(line, foreground, background);
+                assert!(!spans.is_empty());
+                for span in spans {
+                    assert_ne!(span.color, (0xC0, 0xC5, 0xCE), "{line}");
+                    let painted = ratio(span.color, background);
+                    assert!(
+                        painted >= 4.5,
+                        "{:?} is {painted:.2}:1 on {line}",
+                        span.color
+                    );
+                }
+            }
+            let prose = highlight_line("Ordinary sentence.", foreground, background);
+            assert!(prose.iter().any(|span| span.color == foreground));
+            assert!(
+                ratio(parts(theme.cursor), parts(theme.text_inverse)) >= 4.5,
+                "caret"
+            );
+            assert!(
+                ratio(foreground, parts(theme.selected_background)) >= 4.5,
+                "selection"
+            );
+        }
     }
 }

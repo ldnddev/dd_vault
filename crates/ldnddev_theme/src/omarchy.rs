@@ -366,6 +366,20 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Move `color` toward `prose` until it reaches 4.5:1 against `background`.
+pub fn readable_on(color: Rgb, prose: Rgb, background: Rgb) -> Rgb {
+    if contrast_ratio(color, background) >= 4.5 {
+        return color;
+    }
+    for step in 1..=8 {
+        let mixed = mix(color, prose, f64::from(step) / 8.0);
+        if contrast_ratio(mixed, background) >= 4.5 {
+            return mixed;
+        }
+    }
+    prose
+}
+
 fn load_slug(paths: &OmarchyPaths, slug: &str) -> Result<OmarchyColors> {
     if slug.is_empty() || slug.contains('/') || slug.contains("..") {
         return Err(anyhow!("Invalid Omarchy theme name `{slug}`"));

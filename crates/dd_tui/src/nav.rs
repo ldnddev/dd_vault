@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use dd_vault_core::{
-    external_open_target, is_external_url, link_at, wikilink_new_rel, Jump, Session,
+    external_open_target, is_external_url, link_at, wikilink_new_rel, Jump, ResolvedLink, Session,
 };
 
 use crate::open_ext;
 
-use crate::app::{App, ConfirmKind, DiscardNext, JumpAction, Modal, NavigateTo, Pane};
+use crate::app::{App, ConfirmKind, DiscardNext, FinderKind, JumpAction, Modal, NavigateTo, Pane};
 use crate::toasts::ToastLevel;
 
 impl App {
@@ -129,16 +129,22 @@ impl App {
             self.push_toast(ToastLevel::Info, "Image links stay in the preview");
             return;
         }
-        if let Some(rel) = self.resolve_link_path(dst) {
-            self.navigate(NavigateTo {
-                rel,
-                heading: heading.map(str::to_string),
-                cursor: None,
-                scroll: None,
-                scroll_off: None,
-                jump: JumpAction::Record,
-            });
+        if self.open_resolved(dst, heading) {
             return;
+        }
+        let path_like = dst.contains('/') || dst.contains('\\');
+        if !path_like {
+            if let Some(rel) = self.tree.find_file(dst) {
+                self.navigate(NavigateTo {
+                    rel,
+                    heading: heading.map(str::to_string),
+                    cursor: None,
+                    scroll: None,
+                    scroll_off: None,
+                    jump: JumpAction::Record,
+                });
+                return;
+            }
         }
         let current = self.editor.rel.as_ref().map(PathBuf::from);
         match wikilink_new_rel(current.as_deref(), dst) {
@@ -155,13 +161,58 @@ impl App {
         }
     }
 
-    fn resolve_link_path(&self, dst: &str) -> Option<PathBuf> {
+    /// One note for an external open. Ambiguous names stay unresolved.
+    fn resolved_note_path(&self, dst: &str) -> Option<PathBuf> {
+        let from = self.editor.rel.as_ref().map(PathBuf::from);
         if let Some(idx) = &self.index {
-            if let Ok(Some(path)) = idx.resolve_wikilink(dst) {
-                return Some(PathBuf::from(path));
+            match idx.resolve_link(dst, from.as_deref()) {
+                Ok(ResolvedLink::Exact(path)) => return Some(PathBuf::from(path)),
+                Ok(ResolvedLink::Ambiguous(_)) | Err(_) => return None,
+                Ok(ResolvedLink::Missing) => {}
             }
         }
-        self.tree.find_file(dst)
+        if dst.contains('/') || dst.contains('\\') {
+            None
+        } else {
+            self.tree.find_file(dst)
+        }
+    }
+
+    /// `true` when the index opened a note, opened a chooser, or reported an error.
+    fn open_resolved(&mut self, dst: &str, heading: Option<&str>) -> bool {
+        let from = self.editor.rel.as_ref().map(PathBuf::from);
+        let resolved = match &self.index {
+            Some(idx) => idx.resolve_link(dst, from.as_deref()),
+            None => return false,
+        };
+        match resolved {
+            Ok(ResolvedLink::Exact(path)) => {
+                self.navigate(NavigateTo {
+                    rel: PathBuf::from(path),
+                    heading: heading.map(str::to_string),
+                    cursor: None,
+                    scroll: None,
+                    scroll_off: None,
+                    jump: JumpAction::Record,
+                });
+                true
+            }
+            Ok(ResolvedLink::Ambiguous(hits)) => {
+                self.modal = Some(Modal::Finder {
+                    kind: FinderKind::Files,
+                    query: dst.to_string(),
+                    cursor: dst.chars().count(),
+                    selected: 0,
+                    hits,
+                });
+                true
+            }
+            Ok(ResolvedLink::Missing) => false,
+            Err(err) => {
+                self.push_toast(ToastLevel::Error, err.to_string());
+                true
+            }
+        }
     }
 
     pub fn create_and_open_note(&mut self, rel: PathBuf, heading: Option<String>) {
@@ -293,7 +344,7 @@ impl App {
         let resolved = if dst.is_empty() || is_external_url(dst) {
             None
         } else {
-            self.resolve_link_path(dst)
+            self.resolved_note_path(dst)
         };
         external_open_target(
             self.vault.as_ref().map(|vault| vault.root.as_path()),

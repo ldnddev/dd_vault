@@ -21,8 +21,8 @@ pub use fields::{
 };
 pub use omarchy::{
     apply_omarchy, colors_from_str, contrast_ratio, discover, display_name, follow_stamp,
-    load_colors, map_palette, mix, normalize_slug, OmarchyChoice, OmarchyColors, OmarchyPaths,
-    OmarchyTheme, ThemeMode, ThemeOrigin,
+    load_colors, map_palette, mix, normalize_slug, readable_on, OmarchyChoice, OmarchyColors,
+    OmarchyPaths, OmarchyTheme, ThemeMode, ThemeOrigin,
 };
 pub use palette::{Palette, ThemeSource};
 pub use paths::{default_config_home, global_theme_path, local_theme_path};

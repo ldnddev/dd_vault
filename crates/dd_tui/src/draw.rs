@@ -839,11 +839,7 @@ fn render_vault_picker(frame: &mut Frame, app: &App) {
             .map(|(i, label)| picker_line(app, i == selected, label.to_string()))
             .collect()
     } else {
-        let span = visible_span(
-            app.registry.vaults.len(),
-            selected,
-            inner.height as usize,
-        );
+        let span = visible_span(app.registry.vaults.len(), selected, inner.height as usize);
         app.registry.vaults[span.clone()]
             .iter()
             .enumerate()
@@ -1001,7 +997,7 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
     );
     let lines: Vec<Line> = if hits.is_empty() {
         vec![Line::from(Span::styled(
-            "No matches",
+            app.finder_empty,
             Style::default().fg(app.theme.text_secondary),
         ))]
     } else {

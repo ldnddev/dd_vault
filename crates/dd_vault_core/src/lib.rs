@@ -25,10 +25,9 @@ pub use error::Error;
 pub use fs_ops::{
     confined_path, count_entry_files, create_dir, create_file, delete_entry, fail_next_replace,
     notes_file_rel, read_prefix_nofollow, read_vault_bytes, read_vault_text, rel_from_root,
-    remap_moved_path,
-    rename_entry, resolve_inside, restore_trash, symlink_target_escapes, trash_entry,
-    validate_entry_name, vault_entry, wikilink_new_rel, write_vault_file, write_vault_nofollow,
-    TrashRestore,
+    remap_moved_path, rename_entry, resolve_inside, restore_trash, symlink_target_escapes,
+    trash_entry, validate_entry_name, vault_entry, wikilink_new_rel, write_vault_file,
+    write_vault_nofollow, TrashRestore,
 };
 pub use git::{
     commit, load_secret_patterns, pull, push, status, usable_credentials, GitCtx, GitOpResult,
@@ -38,7 +37,7 @@ pub use guard::{
     ai_targets_current, brief_diff, classify_disk_save, content_stamp, copy_sibling, is_missing,
     preview_split_rows, text_stamp, DiskSave,
 };
-pub use index::{FileHit, Index};
+pub use index::{FileHit, Index, ResolvedLink};
 pub use jump::{Jump, JumpList};
 pub use open_ext::{external_open_target, launch_default_app};
 pub use parse::{

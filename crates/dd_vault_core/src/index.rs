@@ -80,6 +80,14 @@ pub struct FileHit {
     pub heading: Option<String>,
 }
 
+/// One vault note, several notes that share a short name, or no note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedLink {
+    Exact(String),
+    Ambiguous(Vec<FileHit>),
+    Missing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReindexReport {
     pub markdown_files: usize,
@@ -114,7 +122,28 @@ impl Index {
     pub fn rebuild(vault: &Vault) -> Result<ReindexReport, Error> {
         crate::vault::ensure_layout(&vault.root, &vault.meta_dir)?;
         let idx = Self::open(&vault.meta_dir)?;
-        idx.conn.execute_batch(
+        // Walk first so a read error never deletes the published index.
+        let mut files = Vec::new();
+        collect_files(&vault.root, &vault.root, &mut files)?;
+        idx.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let built = idx.publish_rebuild(&files);
+        match built {
+            Ok(report) => match idx.conn.execute_batch("COMMIT;") {
+                Ok(()) => Ok(report),
+                Err(err) => {
+                    let _ = idx.conn.execute_batch("ROLLBACK;");
+                    Err(err.into())
+                }
+            },
+            Err(err) => {
+                let _ = idx.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    fn publish_rebuild(&self, files: &[Walked]) -> Result<ReindexReport, Error> {
+        self.conn.execute_batch(
             "DELETE FROM fts_notes;
              DELETE FROM headings;
              DELETE FROM links;
@@ -123,21 +152,21 @@ impl Index {
              DELETE FROM notes;
              DELETE FROM files;",
         )?;
+        #[cfg(test)]
+        fire_rebuild_probe(&self.path);
         let mut report = ReindexReport {
             markdown_files: 0,
             other_files: 0,
             notes_indexed: 0,
         };
-        let mut files = Vec::new();
-        collect_files(&vault.root, &vault.root, &mut files)?;
-        for f in &files {
+        for f in files {
             let kind = file_kind(&f.rel);
             if kind == "note" {
                 report.markdown_files += 1;
             } else {
                 report.other_files += 1;
             }
-            idx.conn.execute(
+            self.conn.execute(
                 "INSERT INTO files (path, mtime, size, hash, kind) VALUES (?1,?2,?3,?4,?5)",
                 params![
                     f.rel.to_string_lossy(),
@@ -147,18 +176,18 @@ impl Index {
                     kind
                 ],
             )?;
-            let file_id = idx.conn.last_insert_rowid();
+            let file_id = self.conn.last_insert_rowid();
             if kind == "note" && f.size <= FTS_MAX_BYTES {
                 if let Ok(bytes) = read_prefix_nofollow(&f.abs, FTS_MAX_BYTES) {
                     if let Ok(src) = String::from_utf8(bytes) {
                         let parsed = parse_note(&f.rel, &src);
-                        idx.insert_note(file_id, &parsed)?;
+                        self.insert_note(file_id, &parsed)?;
                         report.notes_indexed += 1;
                     }
                 }
             }
         }
-        idx.resolve_links()?;
+        self.resolve_links()?;
         Ok(report)
     }
 
@@ -232,15 +261,28 @@ impl Index {
     }
 
     fn resolve_links(&self) -> Result<(), Error> {
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = self.conn.prepare("SELECT id, dst_raw FROM links")?;
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT l.id, f.path, l.dst_raw
+                 FROM links l
+                 JOIN files f ON f.id = l.src_note_id",
+            )?;
             let collected = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             collected
         };
-        for (id, raw) in rows {
-            if let Some(note_id) = self.lookup_note(&raw)? {
+        for (id, src, raw) in rows {
+            let ResolvedLink::Exact(path) = self.resolve_link(&raw, Some(Path::new(&src)))? else {
+                continue;
+            };
+            let note_id: Option<i64> = self
+                .conn
+                .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(note_id) = note_id {
                 self.conn.execute(
                     "UPDATE links SET dst_note_id = ?1 WHERE id = ?2",
                     params![note_id, id],
@@ -250,62 +292,97 @@ impl Index {
         Ok(())
     }
 
-    fn lookup_note(&self, raw: &str) -> Result<Option<i64>, Error> {
-        let stem = Path::new(raw)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(raw);
-        let id = self
+    /// Resolve `raw` from `from` (a vault-relative source note).
+    ///
+    /// An exact path wins over a title. A relative path is resolved from the
+    /// source folder. A short name that matches more than one note stays
+    /// ambiguous instead of returning an arbitrary row.
+    pub fn resolve_link(&self, raw: &str, from: Option<&Path>) -> Result<ResolvedLink, Error> {
+        let dst = link_target(raw);
+        if dst.is_empty() {
+            return Ok(ResolvedLink::Missing);
+        }
+        for path in exact_candidates(dst, from) {
+            if let Some(found) = self.note_at_path(&path)? {
+                return Ok(ResolvedLink::Exact(found));
+            }
+        }
+        if dst.contains('/') || dst.contains('\\') {
+            return Ok(ResolvedLink::Missing);
+        }
+        self.resolve_short_name(dst)
+    }
+
+    fn note_at_path(&self, path: &str) -> Result<Option<String>, Error> {
+        let found = self
             .conn
             .query_row(
-                "SELECT n.file_id FROM notes n
-                 JOIN files f ON f.id = n.file_id
-                 WHERE n.title = ?1
-                    OR f.path = ?2
-                    OR f.path LIKE ?3
-                    OR EXISTS (SELECT 1 FROM aliases a WHERE a.note_id = n.file_id AND a.alias = ?1)
-                 LIMIT 1",
-                params![
-                    stem,
-                    raw,
-                    format!(
-                        "%/{}",
-                        if raw.ends_with(".md") {
-                            raw.to_string()
-                        } else {
-                            format!("{stem}.md")
-                        }
-                    )
-                ],
+                "SELECT path FROM files WHERE path = ?1 AND kind = 'note'",
+                params![path],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(id)
+        Ok(found)
     }
 
-    /// Resolve a `[[target]]` (or markdown path) to a vault-relative file path.
-    pub fn resolve_wikilink(&self, raw: &str) -> Result<Option<String>, Error> {
-        let dst = raw
-            .split('#')
-            .next()
-            .unwrap_or(raw)
-            .split('|')
-            .next()
-            .unwrap_or(raw)
-            .trim();
-        if dst.is_empty() {
-            return Ok(None);
-        }
-        let Some(id) = self.lookup_note(dst)? else {
-            return Ok(None);
+    fn resolve_short_name(&self, dst: &str) -> Result<ResolvedLink, Error> {
+        let stem = Path::new(dst)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(dst);
+        let filename = if dst.contains('.') {
+            dst.to_string()
+        } else {
+            format!("{stem}.md")
         };
-        let path = self
-            .conn
-            .query_row("SELECT path FROM files WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(path)
+        let notes_path = format!("notes/{filename}");
+        let glob = format!("*/{}", glob_literal(&filename));
+        let rows: Vec<(String, String)> = if dst.contains('.') {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.path, n.title FROM notes n
+                 JOIN files f ON f.id = n.file_id
+                 WHERE f.path = ?1 OR f.path = ?2 OR f.path GLOB ?3
+                 ORDER BY f.path",
+            )?;
+            let collected = stmt
+                .query_map(params![filename, notes_path, glob], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.path, n.title FROM notes n
+                 JOIN files f ON f.id = n.file_id
+                 WHERE n.title = ?1
+                    OR EXISTS (
+                        SELECT 1 FROM aliases a
+                        WHERE a.note_id = n.file_id AND a.alias = ?1
+                    )
+                    OR f.path = ?2
+                    OR f.path = ?3
+                    OR f.path GLOB ?4
+                 ORDER BY f.path",
+            )?;
+            let collected = stmt
+                .query_map(params![dst, filename, notes_path, glob], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+        Ok(hits_from_rows(rows))
+    }
+
+    /// Resolve a `[[target]]` (or markdown path) to one vault-relative file.
+    ///
+    /// Ambiguous short names return `None` so a caller can offer a chooser
+    /// through [`Self::resolve_link`].
+    pub fn resolve_wikilink(&self, raw: &str) -> Result<Option<String>, Error> {
+        Ok(match self.resolve_link(raw, None)? {
+            ResolvedLink::Exact(path) => Some(path),
+            ResolvedLink::Ambiguous(_) | ResolvedLink::Missing => None,
+        })
     }
 
     pub fn search_files(&self, query: &str) -> Result<Vec<FileHit>, Error> {
@@ -405,6 +482,116 @@ impl Index {
         }
         self.search_files(query)
     }
+}
+
+fn link_target(raw: &str) -> &str {
+    raw.split('#')
+        .next()
+        .unwrap_or(raw)
+        .split('|')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+}
+
+fn exact_candidates(dst: &str, from: Option<&Path>) -> Vec<String> {
+    let mut raws = vec![dst.to_string()];
+    if let Some(from) = from {
+        if let Some(parent) = from.parent() {
+            if !parent.as_os_str().is_empty() {
+                raws.push(parent.join(dst).to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for raw in raws {
+        let Some(norm) = normalize_rel(&raw) else {
+            continue;
+        };
+        push_unique(&mut out, norm.clone());
+        if !norm.ends_with(".md") && !raw.ends_with('/') && !raw.ends_with('\\') {
+            push_unique(&mut out, format!("{norm}.md"));
+        }
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<String>, path: String) {
+    if !out.iter().any(|have| have == &path) {
+        out.push(path);
+    }
+}
+
+/// Vault-relative path. A leading slash, or `..` that leaves the vault, is `None`.
+fn normalize_rel(raw: &str) -> Option<String> {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '[') {
+            out.push('[');
+            out.push(ch);
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn hits_from_rows(rows: Vec<(String, String)>) -> ResolvedLink {
+    let hits: Vec<FileHit> = rows
+        .into_iter()
+        .map(|(path, title)| FileHit {
+            path,
+            title,
+            snippet: None,
+            heading: None,
+        })
+        .collect();
+    match hits.len() {
+        0 => ResolvedLink::Missing,
+        1 => ResolvedLink::Exact(hits[0].path.clone()),
+        _ => ResolvedLink::Ambiguous(hits),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REBUILD_PROBE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_rebuild_probe(probe: Option<fn(&Path)>) {
+    REBUILD_PROBE.with(|cell| cell.set(probe));
+}
+
+#[cfg(test)]
+fn fire_rebuild_probe(path: &Path) {
+    REBUILD_PROBE.with(|cell| {
+        if let Some(probe) = cell.get() {
+            probe(path);
+        }
+    });
 }
 
 struct Walked {
@@ -554,6 +741,8 @@ fn fuzzy_hits(rows: &[(String, String, String)], query: &str, limit: usize) -> V
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::init;
 
@@ -620,5 +809,139 @@ mod tests {
         assert_eq!(by_alias.as_deref(), Some("notes/hello.md"));
         let missing = idx.resolve_wikilink("nope").expect("miss");
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn resolve_link_prefers_the_exact_path_and_keeps_short_names_ambiguous() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::create_dir_all(root.join("a")).expect("a");
+        fs::create_dir_all(root.join("b")).expect("b");
+        fs::write(root.join("a/Plan.md"), "---\ntitle: Plan\n---\n# Plan\n").expect("a");
+        fs::write(root.join("b/Plan.md"), "---\ntitle: Plan\n---\n# Plan\n").expect("b");
+        fs::write(root.join("a/Source.md"), "See [other](../b/Plan.md).\n").expect("src");
+        fs::write(root.join("notes/index.md"), "See [[Plan]].\n").expect("index");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+
+        assert_eq!(
+            idx.resolve_link("b/Plan.md", None).expect("exact"),
+            ResolvedLink::Exact("b/Plan.md".into())
+        );
+        let ambiguous = idx.resolve_link("Plan", None).expect("short");
+        match ambiguous {
+            ResolvedLink::Ambiguous(hits) => {
+                let paths: Vec<_> = hits.into_iter().map(|hit| hit.path).collect();
+                assert_eq!(
+                    paths,
+                    vec!["a/Plan.md".to_string(), "b/Plan.md".to_string()]
+                );
+            }
+            other => panic!("expected both Plan notes, got {other:?}"),
+        }
+        assert_eq!(
+            idx.resolve_link("../b/Plan.md", Some(Path::new("a/Source.md")))
+                .expect("relative"),
+            ResolvedLink::Exact("b/Plan.md".into())
+        );
+        assert_eq!(
+            idx.resolve_link("Plan", Some(Path::new("a/Source.md")))
+                .expect("sibling"),
+            ResolvedLink::Exact("a/Plan.md".into())
+        );
+        assert!(idx.resolve_wikilink("Plan").expect("wiki").is_none());
+
+        let conn = Connection::open(&idx.path).expect("reader");
+        let relative: Option<String> = conn
+            .query_row(
+                "SELECT f.path FROM links l
+                 JOIN files f ON f.id = l.dst_note_id
+                 WHERE l.dst_raw = '../b/Plan.md'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query");
+        assert_eq!(relative.as_deref(), Some("b/Plan.md"));
+        let short: Option<i64> = conn
+            .query_row(
+                "SELECT l.dst_note_id FROM links l
+                 JOIN files src ON src.id = l.src_note_id
+                 WHERE l.dst_raw = 'Plan' AND src.path = 'notes/index.md'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query")
+            .flatten();
+        assert!(
+            short.is_none(),
+            "an ambiguous short name must not pick a note"
+        );
+    }
+
+    #[test]
+    fn a_reader_does_not_see_a_partial_rebuild() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        for name in ["one", "two", "three"] {
+            fs::write(root.join(format!("notes/{name}.md")), format!("# {name}\n")).expect("note");
+        }
+        Index::rebuild(&vault).expect("first");
+        struct ClearProbe;
+        impl Drop for ClearProbe {
+            fn drop(&mut self) {
+                set_rebuild_probe(None);
+            }
+        }
+        let _guard = ClearProbe;
+        set_rebuild_probe(Some(reader_still_sees_three));
+        fs::write(root.join("notes/four.md"), "# four\n").expect("four");
+        Index::rebuild(&vault).expect("second");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let hits = idx.search_files("four").expect("search");
+        assert!(hits.iter().any(|hit| hit.path.contains("four.md")));
+    }
+
+    fn reader_still_sees_three(path: &Path) {
+        let conn = Connection::open(path).expect("reader");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+            .expect("count");
+        assert!(
+            count >= 3,
+            "a second reader saw {count} notes while the rebuild was unpublished"
+        );
+    }
+
+    #[test]
+    fn a_failed_rebuild_keeps_the_previous_index() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::write(root.join("notes/hello.md"), "# Hello\n\nUniqueKeep\n").expect("hello");
+        Index::rebuild(&vault).expect("first");
+        let blocked = root.join("notes/blocked.md");
+        fs::write(&blocked, "# blocked\n").expect("blocked");
+        let mut perms = fs::metadata(&blocked).expect("meta").permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&blocked, perms.clone()).expect("chmod");
+        let readable = fs::read(&blocked).is_ok();
+        let rebuilt = Index::rebuild(&vault);
+        perms.set_mode(0o644);
+        fs::set_permissions(&blocked, perms).expect("restore");
+        if readable {
+            assert!(rebuilt.is_ok(), "root can still read mode 000");
+        } else {
+            assert!(rebuilt.is_err(), "an unreadable note should fail the walk");
+        }
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let hits = idx.search_content("UniqueKeep").expect("search");
+        assert!(
+            hits.iter().any(|hit| hit.path.contains("hello.md")),
+            "{hits:?}"
+        );
     }
 }

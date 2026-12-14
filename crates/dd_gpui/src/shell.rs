@@ -12,12 +12,12 @@ use dd_edit::{
 use dd_render::encode_png_rgba;
 use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
-    ReindexReport, Session, TreeState, Vault, VaultConfig, confined_path, count_entry_files,
-    create_dir, create_file, daily_rel, ensure_daily, external_open_target, is_external_url,
-    launch_default_app, link_at, load_secret_patterns, middle_ellipsis, name_column_budget,
-    notes_file_rel, parse_note, read_vault_bytes, read_vault_text, remap_moved_path, rename_entry,
-    status, today_ymd, trash_entry, tree_title_text, usable_credentials, validate_entry_name,
-    wikilink_new_rel, write_vault_file,
+    ReindexReport, ResolvedLink, Session, TreeState, Vault, VaultConfig, confined_path,
+    count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
+    is_external_url, launch_default_app, link_at, load_secret_patterns, middle_ellipsis,
+    name_column_budget, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
+    remap_moved_path, rename_entry, status, today_ymd, trash_entry, tree_title_text,
+    usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -369,6 +369,8 @@ pub struct Shell {
     /// Left-hand section. 0 themes, 1 editor, 2 window, 3 ai, 4 keymap, 5 help.
     settings_nav: u8,
     settings_selected: usize,
+    /// Shown when the finder has no rows: Indexing, No matches, or Search unavailable.
+    finder_empty: &'static str,
     measured_mono: String,
     body_cols: u16,
     tree_px: f32,
@@ -723,6 +725,7 @@ impl Shell {
             settings_query_on: false,
             settings_nav: 0,
             settings_selected: 0,
+            finder_empty: "No matches",
             measured_mono: String::new(),
             body_cols: 120,
             tree_px: 0.,
@@ -3280,7 +3283,7 @@ impl Shell {
         let resolved = if dst.is_empty() || is_external_url(dst) {
             None
         } else {
-            self.resolve_link_path(dst)
+            self.resolved_note_path(dst)
         };
         external_open_target(
             self.open.as_ref().map(|open| open.vault.root.as_path()),
@@ -4011,10 +4014,6 @@ impl Shell {
             self.status = Some("No vault open".into());
             return;
         }
-        if self.open.as_ref().is_some_and(|open| open.index.is_none()) {
-            self.status = Some("Index not ready yet".into());
-            return;
-        }
         let hits = self.finder_hits(kind, "");
         self.overlay = Some(Overlay::Finder {
             kind,
@@ -4025,17 +4024,28 @@ impl Shell {
         });
     }
 
-    fn finder_hits(&self, kind: FinderKind, query: &str) -> Vec<FileHit> {
-        let Some(index) = self.open.as_ref().and_then(|open| open.index.as_ref()) else {
-            return Vec::new();
+    fn finder_hits(&mut self, kind: FinderKind, query: &str) -> Vec<FileHit> {
+        let indexing = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.index_rx.is_some());
+        let found =
+            self.open
+                .as_ref()
+                .and_then(|open| open.index.as_ref())
+                .map(|index| match kind {
+                    FinderKind::Files => index.search_files(query),
+                    FinderKind::Content => index.search_content(query),
+                    FinderKind::Tags => index.search_tags(query),
+                    FinderKind::Wiki => index.search_wiki(query),
+                });
+        let (label, hits) = match found {
+            None => (finder_empty_label(false, indexing, false), Vec::new()),
+            Some(Ok(hits)) => (finder_empty_label(true, indexing, false), hits),
+            Some(Err(_)) => (finder_empty_label(true, indexing, true), Vec::new()),
         };
-        let found = match kind {
-            FinderKind::Files => index.search_files(query),
-            FinderKind::Content => index.search_content(query),
-            FinderKind::Tags => index.search_tags(query),
-            FinderKind::Wiki => index.search_wiki(query),
-        };
-        found.unwrap_or_default()
+        self.finder_empty = label;
+        hits
     }
 
     fn refresh_finder(&mut self) {
@@ -4497,7 +4507,13 @@ impl Shell {
             self.status = Some("Image links stay in the preview".into());
             return;
         }
-        if let Some(rel) = self.resolve_link_path(dst) {
+        if self.open_resolved(dst, heading) {
+            return;
+        }
+        let path_like = dst.contains('/') || dst.contains('\\');
+        if !path_like
+            && let Some(rel) = self.open.as_ref().and_then(|open| open.tree.find_file(dst))
+        {
             self.navigate(NavigateTo {
                 rel,
                 heading: heading.map(str::to_string),
@@ -4524,14 +4540,64 @@ impl Shell {
         }
     }
 
-    fn resolve_link_path(&self, dst: &str) -> Option<PathBuf> {
-        let open = self.open.as_ref()?;
-        if let Some(index) = &open.index
-            && let Ok(Some(path)) = index.resolve_wikilink(dst)
-        {
-            return Some(PathBuf::from(path));
+    /// One note for an external open. Ambiguous names stay unresolved.
+    fn resolved_note_path(&self, dst: &str) -> Option<PathBuf> {
+        let from = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editor.rel.as_ref().map(PathBuf::from));
+        if let Some(index) = self.open.as_ref().and_then(|open| open.index.as_ref()) {
+            match index.resolve_link(dst, from.as_deref()) {
+                Ok(ResolvedLink::Exact(path)) => return Some(PathBuf::from(path)),
+                Ok(ResolvedLink::Ambiguous(_)) | Err(_) => return None,
+                Ok(ResolvedLink::Missing) => {}
+            }
         }
-        open.tree.find_file(dst)
+        if dst.contains('/') || dst.contains('\\') {
+            return None;
+        }
+        self.open.as_ref().and_then(|open| open.tree.find_file(dst))
+    }
+
+    /// `true` when the index opened a note, opened a chooser, or reported an error.
+    fn open_resolved(&mut self, dst: &str, heading: Option<&str>) -> bool {
+        let from = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editor.rel.as_ref().map(PathBuf::from));
+        let resolved = match self.open.as_ref().and_then(|open| open.index.as_ref()) {
+            Some(index) => index.resolve_link(dst, from.as_deref()),
+            None => return false,
+        };
+        match resolved {
+            Ok(ResolvedLink::Exact(path)) => {
+                self.navigate(NavigateTo {
+                    rel: PathBuf::from(path),
+                    heading: heading.map(str::to_string),
+                    cursor: None,
+                    scroll: None,
+                    scroll_off: None,
+                    jump: JumpAction::Record,
+                });
+                true
+            }
+            Ok(ResolvedLink::Ambiguous(hits)) => {
+                self.finder_empty = "No matches";
+                self.overlay = Some(Overlay::Finder {
+                    kind: FinderKind::Files,
+                    query: dst.to_string(),
+                    cursor: dst.chars().count(),
+                    selected: 0,
+                    hits,
+                });
+                true
+            }
+            Ok(ResolvedLink::Missing) => false,
+            Err(err) => {
+                self.status = Some(err.to_string());
+                true
+            }
+        }
     }
 
     fn create_and_open_note(&mut self, rel: PathBuf, heading: Option<String>) {
@@ -4794,6 +4860,9 @@ impl Shell {
                 }
                 self.status = Some(format!("Reindex failed: {err}"));
                 self.kick_queued_reindex();
+                if matches!(self.overlay, Some(Overlay::Finder { .. })) {
+                    self.refresh_finder();
+                }
                 true
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
@@ -4801,6 +4870,9 @@ impl Shell {
                     open.index_rx = None;
                 }
                 self.kick_queued_reindex();
+                if matches!(self.overlay, Some(Overlay::Finder { .. })) {
+                    self.refresh_finder();
+                }
                 false
             }
             _ => false,
@@ -4886,7 +4958,7 @@ impl Shell {
                     FinderKind::Wiki => "Wiki",
                 };
                 let labels = if hits.is_empty() {
-                    vec!["No matches".to_string()]
+                    vec![self.finder_empty.to_string()]
                 } else {
                     hits.iter().map(hit_label).collect()
                 };
@@ -7742,7 +7814,11 @@ fn note_line(theme: &GuiTheme, row: &EditorRow) -> gpui::Div {
 }
 
 fn styled_line(theme: &GuiTheme, row: &EditorRow) -> StyledText {
-    let mut spans = highlight_line(&row.text);
+    let mut spans = highlight_line(
+        &row.text,
+        parts(theme.text_primary),
+        parts(theme.body_background),
+    );
     for range in &row.selection {
         spans = with_background(
             &row.text,
@@ -8490,6 +8566,20 @@ fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> 
         );
     }
     panel
+}
+
+fn finder_empty_label(has_index: bool, indexing: bool, failed: bool) -> &'static str {
+    if !has_index {
+        if indexing {
+            "Indexing"
+        } else {
+            "Search unavailable"
+        }
+    } else if failed {
+        "Search unavailable"
+    } else {
+        "No matches"
+    }
 }
 
 fn list_count(selected: usize, len: usize) -> String {
@@ -9514,6 +9604,20 @@ mod chrome_tests {
         assert_eq!(dd_edit::line_click("abcd", past), 4);
         assert!(point_in(bounds, point(px(4.), px(4.))));
         assert!(!point_in(bounds, point(px(90.), px(4.))));
+    }
+
+    #[test]
+    fn finder_empty_distinguishes_indexing_from_failure() {
+        assert_eq!(super::finder_empty_label(false, true, false), "Indexing");
+        assert_eq!(
+            super::finder_empty_label(false, false, false),
+            "Search unavailable"
+        );
+        assert_eq!(
+            super::finder_empty_label(true, false, true),
+            "Search unavailable"
+        );
+        assert_eq!(super::finder_empty_label(true, true, false), "No matches");
     }
 
     #[test]

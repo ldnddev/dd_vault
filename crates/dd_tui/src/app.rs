@@ -36,6 +36,20 @@ pub const CHANNEL_POLL: Duration = Duration::from_millis(100);
 /// Long wait when nothing is pending.
 pub const REST_POLL: Duration = Duration::from_millis(1000);
 
+pub(crate) fn finder_empty_label(has_index: bool, indexing: bool, failed: bool) -> &'static str {
+    if !has_index {
+        if indexing {
+            "Indexing"
+        } else {
+            "Search unavailable"
+        }
+    } else if failed {
+        "Search unavailable"
+    } else {
+        "No matches"
+    }
+}
+
 /// Cached markdown preview. Rebuilt when the buffer, size, theme, or vault tree changes.
 pub(crate) struct PreviewCache {
     pub rel: Option<String>,
@@ -126,14 +140,24 @@ pub enum FinderKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
-    New { parent: PathBuf },
-    Rename { rel: PathBuf },
-    GitCommit { then_push: bool },
+    New {
+        parent: PathBuf,
+    },
+    Rename {
+        rel: PathBuf,
+    },
+    GitCommit {
+        then_push: bool,
+    },
     AiProvider,
-    AiKey { then_enable: bool },
+    AiKey {
+        then_enable: bool,
+    },
     AiModel,
     /// Path for a vault that does not exist in the app yet.
-    VaultPath { create: bool },
+    VaultPath {
+        create: bool,
+    },
     /// Name for the untitled buffer.
     SaveAs,
     /// Name for a note that does not exist yet.
@@ -342,6 +366,8 @@ pub struct App {
     pub preview_inner: Rect,
     pub index: Option<Index>,
     pub index_rx: Option<mpsc::Receiver<Result<ReindexReport, String>>>,
+    /// Shown when the finder has no rows: Indexing, No matches, or Search unavailable.
+    pub finder_empty: &'static str,
     pub watch: Option<crate::watch::VaultWatch>,
     pub reindex_queued: bool,
     pub quiet_reindex: bool,
@@ -527,6 +553,7 @@ impl App {
             preview_inner: Rect::default(),
             index: None,
             index_rx: None,
+            finder_empty: "No matches",
             watch: None,
             reindex_queued: false,
             quiet_reindex: false,
@@ -1319,10 +1346,16 @@ impl App {
                     self.push_toast(ToastLevel::Error, format!("Reindex failed: {err}"));
                 }
                 self.index_rx = None;
+                if matches!(self.modal, Some(Modal::Finder { .. })) {
+                    self.refresh_finder();
+                }
                 noisy
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.index_rx = None;
+                if matches!(self.modal, Some(Modal::Finder { .. })) {
+                    self.refresh_finder();
+                }
                 false
             }
             _ => false,
@@ -1350,10 +1383,6 @@ impl App {
 
     pub fn open_finder(&mut self, kind: FinderKind) {
         self.leader = Leader::None;
-        if self.index.is_none() {
-            self.push_toast(ToastLevel::Warning, "Index not ready yet");
-            return;
-        }
         let hits = self.finder_hits(kind, "");
         self.modal = Some(Modal::Finder {
             kind,
@@ -1364,17 +1393,21 @@ impl App {
         });
     }
 
-    pub fn finder_hits(&self, kind: FinderKind, query: &str) -> Vec<FileHit> {
-        let Some(idx) = &self.index else {
-            return Vec::new();
-        };
-        let res = match kind {
+    pub fn finder_hits(&mut self, kind: FinderKind, query: &str) -> Vec<FileHit> {
+        let indexing = self.index_rx.is_some();
+        let found = self.index.as_ref().map(|idx| match kind {
             FinderKind::Files => idx.search_files(query),
             FinderKind::Content => idx.search_content(query),
             FinderKind::Tags => idx.search_tags(query),
             FinderKind::Wiki => idx.search_wiki(query),
+        });
+        let (label, hits) = match found {
+            None => (finder_empty_label(false, indexing, false), Vec::new()),
+            Some(Ok(hits)) => (finder_empty_label(true, indexing, false), hits),
+            Some(Err(_)) => (finder_empty_label(true, indexing, true), Vec::new()),
         };
-        res.unwrap_or_default()
+        self.finder_empty = label;
+        hits
     }
 
     pub fn refresh_finder(&mut self) {
@@ -1664,12 +1697,7 @@ impl App {
             return fit_footer(width, &left, middle, &[quit]);
         }
         if self.vault.is_none() {
-            return fit_footer(
-                width,
-                &left,
-                &["c: Create vault", "o: Open vault"],
-                &[quit],
-            );
+            return fit_footer(width, &left, &["c: Create vault", "o: Open vault"], &[quit]);
         }
         if self.preview_read {
             let middle: &[&str] = if self.preview_visual.is_some() {

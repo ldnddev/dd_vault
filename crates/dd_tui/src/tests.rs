@@ -2672,6 +2672,69 @@ fn gf_jumps_to_heading() {
 }
 
 #[test]
+fn gf_exact_path_opens_that_note_and_a_short_name_asks() {
+    let (_dir, mut app) = vault_app();
+    let root = app.vault.as_ref().unwrap().root.clone();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::write(root.join("a/Plan.md"), "---\ntitle: Plan\n---\n# Plan\n").unwrap();
+    std::fs::write(root.join("b/Plan.md"), "---\ntitle: Plan\n---\n# Plan\n").unwrap();
+    std::fs::write(
+        root.join("notes/source.md"),
+        "See [[b/Plan.md]] and [[Plan]].\n",
+    )
+    .unwrap();
+    let vault = app.vault.clone().unwrap();
+    dd_vault_core::Index::rebuild(&vault).unwrap();
+    app.index = Some(dd_vault_core::Index::open(&vault.meta_dir).unwrap());
+    app.reload_tree();
+    app.open_file(std::path::PathBuf::from("notes/source.md"));
+    app.follow_target("b/Plan.md", None);
+    assert_eq!(app.editor.rel.as_deref(), Some("b/Plan.md"));
+    app.open_file(std::path::PathBuf::from("notes/source.md"));
+    app.follow_target("Plan", None);
+    match &app.modal {
+        Some(Modal::Finder {
+            kind: FinderKind::Files,
+            hits,
+            ..
+        }) => {
+            let paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+            assert!(paths.contains(&"a/Plan.md"), "{paths:?}");
+            assert!(paths.contains(&"b/Plan.md"), "{paths:?}");
+        }
+        other => panic!("expected a chooser, got {other:?}"),
+    }
+    app.modal = None;
+    app.follow_target("missing/Plan.md", None);
+    assert_ne!(app.editor.rel.as_deref(), Some("a/Plan.md"));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Confirm {
+            kind: ConfirmKind::CreateNote { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn finder_says_indexing_or_unavailable() {
+    let (_dir, mut app) = vault_app();
+    app.index = None;
+    app.index_rx = None;
+    app.open_finder(FinderKind::Files);
+    assert_eq!(app.finder_empty, "Search unavailable");
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Finder { ref hits, .. }) if hits.is_empty()
+    ));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.index_rx = Some(rx);
+    app.open_finder(FinderKind::Files);
+    assert_eq!(app.finder_empty, "Indexing");
+}
+
+#[test]
 fn gf_missing_wikilink_confirms_create() {
     let (_dir, mut app) = vault_app();
     let root = app.vault.as_ref().unwrap().root.clone();
@@ -2838,9 +2901,15 @@ fn first_launch_creates_a_vault_and_reopens_the_note() {
     assert!(text.contains("Create vault"), "{text}");
     assert!(text.contains("Open existing vault"), "{text}");
     send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
-    assert!(matches!(app.modal, Some(Modal::VaultPicker { selected: 1 })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::VaultPicker { selected: 1 })
+    ));
     send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
-    assert!(matches!(app.modal, Some(Modal::VaultPicker { selected: 0 })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::VaultPicker { selected: 0 })
+    ));
 
     let dest = dir.path().join("fresh");
     send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
@@ -2881,7 +2950,11 @@ fn first_launch_creates_a_vault_and_reopens_the_note() {
     again.registry = Registry::load(again.paths.as_ref().unwrap()).expect("registry");
     again.apply_initial_vault(None);
     assert_eq!(again.editor.rel.as_deref(), Some("notes/Hello.md"));
-    assert!(again.editor.text().contains("Hello"), "{}", again.editor.text());
+    assert!(
+        again.editor.text().contains("Hello"),
+        "{}",
+        again.editor.text()
+    );
 }
 
 #[test]
