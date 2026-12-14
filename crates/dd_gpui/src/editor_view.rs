@@ -64,6 +64,7 @@ pub struct SessionWrite<'a> {
     pub explore: bool,
     pub tree_split: u16,
     pub preview_split: u16,
+    pub widen_tree: bool,
     pub tree_expanded: Vec<String>,
     pub tree_selected: Option<String>,
     pub tree_top: Option<String>,
@@ -84,6 +85,7 @@ pub fn remember_session(session: &mut Session, write: SessionWrite<'_>) {
     session.explore = write.explore;
     session.tree_split = write.tree_split;
     session.preview_split = write.preview_split;
+    session.widen_tree = write.widen_tree;
     session.tree_expanded = write.tree_expanded;
     session.tree_selected = write.tree_selected;
     session.tree_top = write.tree_top;
@@ -344,6 +346,7 @@ mod tests {
                 explore: false,
                 tree_split: 0,
                 preview_split: 0,
+                widen_tree: true,
                 tree_expanded: Vec::new(),
                 tree_selected: None,
                 tree_top: None,
@@ -370,6 +373,7 @@ mod tests {
                 explore: false,
                 tree_split: 0,
                 preview_split: 0,
+                widen_tree: true,
                 tree_expanded: Vec::new(),
                 tree_selected: None,
                 tree_top: None,
@@ -394,6 +398,7 @@ mod tests {
                 explore: true,
                 tree_split: 14,
                 preview_split: 8,
+                widen_tree: true,
                 tree_expanded: vec!["notes".into()],
                 tree_selected: Some("notes/n.md".into()),
                 tree_top: None,
@@ -404,6 +409,7 @@ mod tests {
         assert!(session.focus);
         assert!(session.explore);
         assert_eq!(session.tree_split, 14);
+        assert!(session.widen_tree);
         assert_eq!(session.preview_split, 8);
         assert!(session.tree_place);
         assert_eq!(session.tree_selected.as_deref(), Some("notes/n.md"));

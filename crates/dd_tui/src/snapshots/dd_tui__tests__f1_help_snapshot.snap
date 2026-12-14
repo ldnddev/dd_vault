@@ -6,24 +6,24 @@ expression: text
 ┌ dd_vault ────────────────────────────────────────────────────────────────────────────── no vault ┐
 │Files on disk. Opinions in git.                                                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ vault ────────────────┐┌ (no note) — NORMAL ────┌ Settings ──────────────────────────────────────┐
-│c: Create vault        ││c: Create vault         │> Themes     │Themes                            │
-│o: Open vault          ││o: Open existing vault  │  Editor     │j/k move    Tab section           │
-│                       ││                        │  Window     │Hex: #0F1114   Enter edit         │
-│                       ││                        │  AI         │                                  │
-│                       ││                        │  Keymap     │┌ Surfaces ──────────────────────┐│
-│                       ││                        │  Help       ││> base_background        #0F1114││
-│                       ││                        │             ││  body_background        #2A2D31││
-│                       ││                        │             ││  modal_background       #1C1E21││
-│                       ││                        │             ││  selected_background    #0F1114││
-│                       ││                        │             │└────────────────────────────────┘│
-│                       │└────────────────────────│             │                                  │
-│                       │┌ preview ───────────────│             │┌ Text ──────────────────────────┐│
-│                       ││open a note to preview  │             ││  text_primary           #F5F6F7││
-│                       ││                        │             ││  text_secondary         #9EA3AA││
-│                       ││                        │             ││  text_labels            #FFAF46││
-│                       ││                        │             ││  text_active_focus      #64B4F5││
-│                       ││                        │             ││  modal_labels           #64B4F5││
-│                       ││                        │             │y Save    R Revert    t global    │
-└───────────────────────┘└────────────────────────└────────────────────────────────────────────────┘
+┌ vault ───────────────────────────────┐ORMAL ────┌ Settings ──────────────────────────────────────┐
+│c: Create vault                       │t         │> Themes     │Themes                            │
+│o: Open vault                         │ng vault  │  Editor     │j/k move    Tab section           │
+│                                      │          │  Window     │Hex: #0F1114   Enter edit         │
+│                                      │          │  AI         │                                  │
+│                                      │          │  Keymap     │┌ Surfaces ──────────────────────┐│
+│                                      │          │  Help       ││> base_background        #0F1114││
+│                                      │          │             ││  body_background        #2A2D31││
+│                                      │          │             ││  modal_background       #1C1E21││
+│                                      │          │             ││  selected_background    #0F1114││
+│                                      │          │             │└────────────────────────────────┘│
+│                                      │──────────│             │                                  │
+│                                      │──────────│             │┌ Text ──────────────────────────┐│
+│                                      │ preview  │             ││  text_primary           #F5F6F7││
+│                                      │          │             ││  text_secondary         #9EA3AA││
+│                                      │          │             ││  text_labels            #FFAF46││
+│                                      │          │             ││  text_active_focus      #64B4F5││
+│                                      │          │             ││  modal_labels           #64B4F5││
+│                                      │          │             │y Save    R Revert    t global    │
+└──────────────────────────────────────┘──────────└────────────────────────────────────────────────┘
 F1: Settings  Esc: Close  Ctrl+Q: Quit

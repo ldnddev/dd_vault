@@ -17,6 +17,7 @@ pub enum PrefId {
     Focus,
     Zen,
     Explore,
+    WidenTree,
     AiOn,
     Provider(&'static str),
     Model,
@@ -70,6 +71,11 @@ pub fn items(nav: u8) -> Vec<Pref> {
                 keys: "<Space>e",
                 id: PrefId::Explore,
             },
+            Pref {
+                title: "Widen tree on focus",
+                keys: "",
+                id: PrefId::WidenTree,
+            },
         ],
         3 => ai_items(),
         4 => keymap_items(),
@@ -108,6 +114,7 @@ pub fn value(app: &App, id: PrefId) -> String {
         PrefId::Focus => on_off(app.focus),
         PrefId::Zen => on_off(app.zen),
         PrefId::Explore => on_off(app.explore),
+        PrefId::WidenTree => on_off(app.widen_tree),
         PrefId::AiOn => on_off(app.ai.settings.enabled),
         PrefId::Provider(name) => {
             if app.ai.settings.provider == name {
@@ -178,6 +185,10 @@ fn run(app: &mut App, id: PrefId) {
         PrefId::Focus => app.toggle_focus(),
         PrefId::Zen => app.toggle_zen(),
         PrefId::Explore => app.toggle_explore(),
+        PrefId::WidenTree => {
+            app.widen_tree = !app.widen_tree;
+            app.save_session();
+        }
         PrefId::AiOn => {
             if app.ai.settings.enabled {
                 app.ai_disable();

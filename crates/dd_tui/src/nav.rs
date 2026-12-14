@@ -438,6 +438,7 @@ impl App {
             preview_scroll: self.preview_scroll,
             preview_split: self.preview_split,
             tree_split: self.tree_split,
+            widen_tree: self.widen_tree,
             zen: self.zen,
             focus: self.focus,
             explore: self.explore,
@@ -469,6 +470,8 @@ impl App {
         self.preview_scroll = session.preview_scroll;
         self.preview_split = session.preview_split;
         self.tree_split = session.tree_split;
+        self.widen_tree = session.widen_tree;
+        self.tree_hold = false;
         self.zen = session.zen;
         self.focus = session.focus;
         self.explore = session.explore;

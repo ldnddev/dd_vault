@@ -333,7 +333,10 @@ fn default_layout_snapshot_wide() {
     assert!(text.contains("no vault"));
     assert!(text.contains("F1: Settings"));
     assert!(!text.contains("F2"));
-    assert!(text.contains("NORMAL"));
+    assert!(
+        text.contains("ORMAL"),
+        "the mode stays put; the wide tree covers its first letter"
+    );
 }
 
 #[test]
@@ -2073,7 +2076,8 @@ fn space_h_zen_hides_tree_preview_ai_keeps_chrome() {
 #[test]
 fn drag_resizes_tree_split() {
     let (_dir, mut app) = vault_app();
-    let _ = buffer_text(&mut app, 100, 24);
+    let _ = buffer_text(&mut app, 120, 24);
+    assert_eq!(app.tree_area.width, 48);
     let edge = app.tree_area.x + app.tree_area.width.saturating_sub(1);
     let y = app.tree_area.y + 2;
     let before = app.tree_area.width;
@@ -2086,21 +2090,27 @@ fn drag_resizes_tree_split() {
     .expect("down");
     app.handle_event(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Drag(MouseButton::Left),
-        column: 40,
+        column: 36,
         row: y,
         modifiers: KeyModifiers::NONE,
     }))
     .expect("drag");
     app.handle_event(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
-        column: 40,
+        column: 36,
         row: y,
         modifiers: KeyModifiers::NONE,
     }))
     .expect("up");
-    let _ = buffer_text(&mut app, 100, 24);
+    let _ = buffer_text(&mut app, 120, 24);
     assert_ne!(app.tree_area.width, before, "tree split should move");
-    assert_eq!(app.tree_split, 40);
+    assert_eq!(app.tree_split, 36);
+    assert!(app.tree_hold);
+    assert_eq!(app.tree_area.width, 36, "a drag holds the resting width");
+    let _ = buffer_text(&mut app, 160, 24);
+    assert!(!app.tree_hold, "a resize clears the hold");
+    assert_eq!(app.tree_split, 36);
+    assert_eq!(app.tree_area.width, 56);
 }
 
 #[test]
@@ -3138,6 +3148,51 @@ fn untitled_draft_survives_cancel_and_saves() {
     assert!(!app.editor.dirty);
     let saved = std::fs::read_to_string(dir.path().join("notes/notes/First.md")).unwrap();
     assert!(saved.contains('X'), "{saved}");
+}
+
+#[test]
+fn focused_tree_covers_the_editor_and_keeps_its_layout() {
+    let (_dir, mut app) = vault_app();
+    app.pane = Pane::Tree;
+    for (width, resting, focused) in [(80u16, 20u16, 32u16), (120, 30, 48), (160, 32, 56)] {
+        let _ = buffer_text(&mut app, width, 24);
+        assert_eq!(app.tree_area.width, focused, "focused {width}");
+        assert_eq!(
+            app.editor_area.x, resting,
+            "editor stays at the resting edge"
+        );
+        assert_eq!(app.editor_area.width, width - resting);
+        assert_eq!(
+            app.tree_split, 0,
+            "the overlay is not written into the split"
+        );
+    }
+    let _ = buffer_text(&mut app, 120, 24);
+    let wrap = app.editor_wrap_width();
+    let editor_w = app.editor_area.width;
+    app.pane = Pane::Editor;
+    let _ = buffer_text(&mut app, 120, 24);
+    assert_eq!(app.tree_area.width, 30);
+    assert_eq!(app.editor_area.width, editor_w);
+    assert_eq!(app.editor_wrap_width(), wrap);
+    app.pane = Pane::Tree;
+    app.widen_tree = false;
+    let _ = buffer_text(&mut app, 120, 24);
+    assert_eq!(app.tree_area.width, 30);
+    app.widen_tree = true;
+    app.tree_split = 50;
+    let _ = buffer_text(&mut app, 120, 24);
+    assert_eq!(app.tree_area.width, 50, "a wider split does not shrink");
+    app.tree_split = 36;
+    let _ = buffer_text(&mut app, 120, 24);
+    assert_eq!(app.tree_area.width, 48);
+    assert_eq!(app.editor_area.x, 36);
+    app.save_session();
+    app.tree_split = 12;
+    app.widen_tree = false;
+    app.restore_session();
+    assert_eq!(app.tree_split, 36);
+    assert!(app.widen_tree);
 }
 
 #[test]

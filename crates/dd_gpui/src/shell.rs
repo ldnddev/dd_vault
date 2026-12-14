@@ -14,8 +14,8 @@ use dd_vault_core::{
     FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
     ReindexReport, ResolvedLink, Session, TreeState, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
-    is_external_url, launch_default_app, link_at, load_secret_patterns, marked_parts,
-    middle_ellipsis, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
+    focused_tree_cols, is_external_url, launch_default_app, link_at, load_secret_patterns,
+    marked_parts, middle_ellipsis, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
     remap_moved_path, rename_entry, status, today_ymd, trash_entry, tree_title_text,
     usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
 };
@@ -38,7 +38,7 @@ use crate::ai_card::{AiCard, AiKey, AiPoll, AiPrepare, AiSize, NoteSnap, masked_
 use crate::chrome::{
     self, EditMode, FooterKind, ToastLevel, editor_key, extra_theme_fields, footer_line,
     help_lines, preview_fixed_px, prune_toasts, push_toast, show_ai, show_preview, show_tree,
-    tree_width_px,
+    tree_cols, tree_width_px,
 };
 use crate::colors::{self, GuiTheme, from_palette};
 use crate::commands::{
@@ -145,6 +145,7 @@ struct OpenVault {
     explore: bool,
     tree_split: u16,
     preview_split: u16,
+    widen_tree: bool,
 }
 
 #[derive(Clone)]
@@ -374,6 +375,8 @@ pub struct Shell {
     measured_mono: String,
     body_cols: u16,
     tree_px: f32,
+    /// A divider drag this visit. The overlay stays off until focus or the width changes.
+    tree_hold: bool,
     /// Last tree click: path, and whether it hit the triangle.
     tree_click: Option<(PathBuf, bool)>,
 }
@@ -419,6 +422,10 @@ struct VaultPanes {
     ai: Option<AiPaint>,
     /// Tree painted over the editor when the column is hidden and the tree is focused.
     drawer: bool,
+    /// Focused tree painted over the resting editor column.
+    overlay: bool,
+    /// Resting tree width in pixels. The editor column keeps this width.
+    resting: f32,
 }
 
 enum Body {
@@ -736,6 +743,7 @@ impl Shell {
             measured_mono: String::new(),
             body_cols: 120,
             tree_px: 0.,
+            tree_hold: false,
             tree_click: None,
         };
         if shell.open.as_ref().is_some_and(|open| open.zen) {
@@ -784,6 +792,9 @@ impl Shell {
         let show_tree_pane =
             self.open.is_some() && show_tree(zen, focus_mode, explore, reading, self.body_cols);
         let pane_tree = self.open.as_ref().is_some_and(|open| open.pane_tree);
+        if !pane_tree {
+            self.tree_hold = false;
+        }
         let drawer = pane_tree && !show_tree_pane && !reading && !zen && !focus_mode;
         let preview_on = self.open.as_ref().is_some_and(|open| open.preview_visible);
         let ai_here = self.open.is_some() && show_ai(zen, reading);
@@ -801,10 +812,26 @@ impl Shell {
         let split = self.open.as_ref().map(|open| open.tree_split).unwrap_or(0);
         let char_w = (self.char_w / px(1.)).max(1.0);
         let body_px = window.viewport_size().width / px(1.);
-        self.tree_px = if show_tree_pane {
+        let resting_cols = if show_tree_pane {
+            tree_cols(split, self.body_cols)
+        } else {
+            0
+        };
+        let widen = show_tree_pane
+            && pane_tree
+            && !self.tree_hold
+            && self.open.as_ref().is_some_and(|open| open.widen_tree);
+        let drawn_cols = focused_tree_cols(self.body_cols, resting_cols, widen);
+        let resting_px = if show_tree_pane {
             tree_width_px(split, char_w, body_px)
         } else {
             0.0
+        };
+        let wide = show_tree_pane && drawn_cols > resting_cols;
+        let mut drawn_px = if wide {
+            f32::from(drawn_cols) * char_w
+        } else {
+            resting_px
         };
         let confirm = self.confirm_message();
         let overlay = self.overlay_view();
@@ -828,17 +855,16 @@ impl Shell {
             if drawer {
                 let half = body_px * 0.5;
                 let want = (char_w * 22.0).clamp(char_w * 16.0, char_w * 28.0);
-                self.tree_px = want.min(half).max(char_w * 8.0);
+                drawn_px = want.min(half).max(char_w * 8.0);
             }
+            self.tree_px = drawn_px;
             let tree = if show_tree_pane || drawer {
                 Some(self.tree_view(window))
             } else {
                 None
             };
-            if drawer {
-                // The editor stays full width. The drawer is an overlay.
-                self.tree_px = 0.0;
-            }
+            // The editor keeps the resting width. A drawer or a focused tree paints on top.
+            self.tree_px = if drawer { 0.0 } else { resting_px };
             let notes = if reading {
                 None
             } else {
@@ -855,6 +881,8 @@ impl Shell {
                 preview,
                 ai: ai_pane,
                 drawer,
+                overlay: wide && !drawer,
+                resting: resting_px,
             }))
         } else {
             self.hit.notes = None;
@@ -926,7 +954,11 @@ impl Shell {
     fn update_body_cols(&mut self, window: &Window) {
         let width = window.viewport_size().width / px(1.);
         let char_w = (self.char_w / px(1.)).max(1.0);
-        self.body_cols = (width / char_w).floor().clamp(1.0, 500.0) as u16;
+        let next = (width / char_w).floor().clamp(1.0, 500.0) as u16;
+        if next != self.body_cols {
+            self.tree_hold = false;
+        }
+        self.body_cols = next;
         let height = window.viewport_size().height / px(1.);
         let body = (height - CHROME * 2.0).max(LINE);
         self.help_view = (body / LINE).floor().max(1.0) as usize;
@@ -2227,6 +2259,7 @@ impl Shell {
         let (open, watch_status) = attach_vault(vault);
         self.status = watch_status;
         self.preview_cache = None;
+        self.tree_hold = false;
         self.open = Some(open);
         self.queue_reindex();
     }
@@ -2699,6 +2732,7 @@ impl Shell {
                 explore: open.explore,
                 tree_split: open.tree_split,
                 preview_split: open.preview_split,
+                widen_tree: open.widen_tree,
                 tree_expanded: open.tree.expanded_list(),
                 tree_selected: open
                     .tree
@@ -2783,6 +2817,7 @@ impl Shell {
                 let (open, watch_status) = attach_vault(vault);
                 self.status = watch_status;
                 self.preview_cache = None;
+                self.tree_hold = false;
                 self.open = Some(open);
                 self.queue_reindex();
             }
@@ -2809,6 +2844,11 @@ impl Shell {
         }
         if self.hit_tree(event.position) {
             self.click_tree(event);
+        } else if self.tree_covers(event.position) {
+            if let Some(open) = &mut self.open {
+                open.pane_tree = true;
+                open.focus_preview = false;
+            }
         } else if self.hit_preview(event.position) {
             self.click_preview(event);
         } else if let Some((line, col, in_gutter)) = self.hit_notes(event.position, false) {
@@ -2858,8 +2898,10 @@ impl Shell {
             }
             return true;
         }
+        let tree_over = self.tree_covers(pos);
         if let Some(hit) = self.line_hits.cmd
             && point_in(hit.bounds, pos)
+            && !tree_over
         {
             let col = caret_column(hit.bounds, pos, width, hit.prefix);
             if let Some(open) = &mut self.open
@@ -2997,6 +3039,12 @@ impl Shell {
         self.hit.tree.is_some_and(|bounds| bounds.contains(&pos))
     }
 
+    fn tree_covers(&self, pos: Point<Pixels>) -> bool {
+        self.hit
+            .tree_pane
+            .is_some_and(|bounds| bounds.contains(&pos))
+    }
+
     fn click_tree(&mut self, event: &MouseDownEvent) {
         let Some(bounds) = self.hit.tree else {
             return;
@@ -3028,7 +3076,10 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|(prev, part)| prev == &rel && *part == triangle);
         self.tree_click = Some((rel, triangle));
-        if triangle && !same && let Some(open) = &mut self.open {
+        if triangle
+            && !same
+            && let Some(open) = &mut self.open
+        {
             open.tree.toggle_at(index);
         } else if !triangle && same {
             self.activate_tree();
@@ -6737,6 +6788,15 @@ impl Shell {
                     self.toggle_explore();
                 }
             }
+            SettingId::WidenTree => {
+                if !self.need_vault() {
+                    return;
+                }
+                if let Some(open) = &mut self.open {
+                    open.widen_tree = !open.widen_tree;
+                }
+                self.persist();
+            }
             SettingId::AiEnabled => {
                 if self.ai.settings.enabled {
                     self.ai_disable();
@@ -6760,6 +6820,7 @@ impl Shell {
             SettingId::FocusMode => vault(self.open.as_ref().map(|open| open.focus_mode)),
             SettingId::Zen => vault(self.open.as_ref().map(|open| open.zen)),
             SettingId::Explore => vault(self.open.as_ref().map(|open| open.explore)),
+            SettingId::WidenTree => vault(self.open.as_ref().map(|open| open.widen_tree)),
             SettingId::AiEnabled => on_off(self.ai.settings.enabled).to_string(),
             SettingId::AiProvider(name) => {
                 if self.ai.settings.provider == name {
@@ -7373,6 +7434,7 @@ impl Shell {
                 if let Some(open) = &mut self.open {
                     open.tree_split = cols.clamp(12, max);
                 }
+                self.tree_hold = true;
             }
             SplitDrag::Preview => {
                 let Some(bounds) = self.hit.preview_pane else {
@@ -7772,8 +7834,12 @@ fn vault_body(theme: &GuiTheme, panes: &VaultPanes, entity: Entity<Shell>) -> gp
         .relative();
     if let Some(tree) = &panes.tree
         && !panes.drawer
+        && !panes.overlay
     {
         row = row.child(tree_pane(theme, tree, entity.clone()));
+    }
+    if panes.overlay {
+        row = row.child(div().w(px(panes.resting.max(0.0))).h_full().flex_shrink(0.));
     }
     row = row.child(editor_column(
         theme,
@@ -7782,7 +7848,7 @@ fn vault_body(theme: &GuiTheme, panes: &VaultPanes, entity: Entity<Shell>) -> gp
         &panes.ai,
         entity.clone(),
     ));
-    if panes.drawer
+    if (panes.drawer || panes.overlay)
         && let Some(tree) = &panes.tree
     {
         row = row.child(
@@ -9274,12 +9340,14 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
     let mut explore = false;
     let mut tree_split = 0u16;
     let mut preview_split = 0u16;
+    let mut widen_tree = true;
     if let Some(session) = Session::load(&vault.meta_dir) {
         zen = session.zen;
         focus_mode = session.focus;
         explore = session.explore;
         tree_split = session.tree_split;
         preview_split = session.preview_split;
+        widen_tree = session.widen_tree;
         if let Some(saved) = session.wrap {
             wrap = saved;
         }
@@ -9380,6 +9448,7 @@ fn attach_vault(vault: Vault) -> (OpenVault, Option<String>) {
             explore,
             tree_split,
             preview_split,
+            widen_tree,
         },
         status,
     )

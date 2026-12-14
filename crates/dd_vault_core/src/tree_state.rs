@@ -703,6 +703,19 @@ pub fn tree_title_text(
 /// Shown when a filter matches nothing.
 pub const FILTER_EMPTY: &str = "No matching files or folders · Esc to return";
 
+/// Columns to draw while the tree is focused.
+///
+/// `resting` is the saved or automatic split. The result never shrinks that.
+/// Below 80 columns, or when widening is off, the tree stays at `resting`.
+pub fn focused_tree_cols(body: u16, resting: u16, widen: bool) -> u16 {
+    if !widen || body < 80 {
+        return resting;
+    }
+    let aim = u16::try_from((u32::from(body) * 40) / 100).unwrap_or(resting);
+    let room = body.saturating_sub(48);
+    resting.max(aim.min(56).min(room))
+}
+
 /// Text shown for one row inside `width` columns, prefix included.
 pub fn row_label(row: &VisibleRow, width: usize) -> String {
     let prefix_cols = row.prefix.chars().count();
@@ -870,5 +883,15 @@ mod tests {
             tree.selected_rel().as_deref(),
             Some(Path::new("notes/projects/Beacon"))
         );
+    }
+
+    #[test]
+    fn focused_width_follows_the_table_and_never_shrinks() {
+        assert_eq!(focused_tree_cols(80, 20, true), 32);
+        assert_eq!(focused_tree_cols(120, 30, true), 48);
+        assert_eq!(focused_tree_cols(160, 32, true), 56);
+        assert_eq!(focused_tree_cols(120, 50, true), 50);
+        assert_eq!(focused_tree_cols(120, 30, false), 30);
+        assert_eq!(focused_tree_cols(79, 16, true), 16);
     }
 }

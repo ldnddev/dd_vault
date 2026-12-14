@@ -45,6 +45,13 @@ pub struct Session {
     /// True once this session has stored a tree place, including a fully collapsed tree.
     #[serde(default)]
     pub tree_place: bool,
+    /// On unless this session explicitly turned it off. Older files omit the key.
+    #[serde(default = "default_true")]
+    pub widen_tree: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Session {
@@ -93,5 +100,19 @@ mod tests {
         assert_eq!(loaded.wrap, Some(true));
         assert_eq!(loaded.preview, Some(false));
         assert_eq!(loaded.pane.as_deref(), Some("editor"));
+    }
+
+    #[test]
+    fn older_session_widens_the_tree_until_turned_off() {
+        let dir = tempfile::tempdir().expect("tmp");
+        fs::write(Session::path(dir.path()), "note = \"a.md\"\n").expect("write");
+        let loaded = Session::load(dir.path()).expect("load");
+        assert!(loaded.widen_tree);
+        let off = Session {
+            widen_tree: false,
+            ..Session::default()
+        };
+        off.save(dir.path()).expect("save");
+        assert!(!Session::load(dir.path()).expect("reload").widen_tree);
     }
 }

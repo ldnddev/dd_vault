@@ -8,7 +8,7 @@ use crate::app::{App, Modal, Pane, PreviewCache, PromptKind, TextLine};
 use crate::help::build_help_text;
 use crate::toasts::render_toasts;
 use crate::tree::{middle_ellipsis, tree_title_text, VisibleRow};
-use dd_vault_core::NodeKind;
+use dd_vault_core::{focused_tree_cols, NodeKind};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.modal_line = TextLine::default();
@@ -233,6 +233,9 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.width != app.body_width || app.pane != Pane::Tree {
+        app.tree_hold = false;
+    }
     app.body_width = area.width;
     let show_tree = app.tree_layout_visible();
     let right;
@@ -304,12 +307,6 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
         app.theme.border_default
     };
 
-    if app.tree_area.width > 0 {
-        paint_tree_pane(frame, app, tree_border);
-    } else {
-        app.tree_inner = Rect::default();
-    }
-
     if app.editor_area.width > 0 {
         render_editor(frame, app, editor_border);
     }
@@ -319,6 +316,18 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             render_preview(frame, app, preview_border);
         }
+    }
+    if show_tree && app.tree_area.width > 0 {
+        let resting = app.tree_area.width;
+        let widen = app.pane == Pane::Tree && app.widen_tree && !app.tree_hold;
+        let drawn = focused_tree_cols(area.width, resting, widen).min(area.width);
+        app.tree_area.width = drawn;
+        if drawn > resting {
+            frame.render_widget(Clear, app.tree_area);
+        }
+        paint_tree_pane(frame, app, tree_border);
+    } else {
+        app.tree_inner = Rect::default();
     }
     if !ai_full && app.ai_layout_visible() {
         render_ai_overlay(frame, app, area);

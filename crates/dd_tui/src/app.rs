@@ -393,6 +393,10 @@ pub struct App {
     pub explore: bool,
     pub tree_split: u16,
     pub preview_split: u16,
+    /// Widen the tree while it is focused. Saved with the vault.
+    pub widen_tree: bool,
+    /// A divider drag this visit. The overlay stays off until the pane or width changes.
+    pub tree_hold: bool,
     pub split_drag: Option<SplitDrag>,
     pub body_width: u16,
     pub jumps: JumpList,
@@ -574,6 +578,8 @@ impl App {
             explore: false,
             tree_split: 0,
             preview_split: 0,
+            widen_tree: true,
+            tree_hold: false,
             split_drag: None,
             body_width: 120,
             jumps: JumpList::default(),
@@ -637,6 +643,8 @@ impl App {
         self.preview_lines.clear();
         self.tree_split = 0;
         self.preview_split = 0;
+        self.widen_tree = true;
+        self.tree_hold = false;
         self.preview_scroll = 0;
         self.registry.register(&vault);
         self.persist_registry();

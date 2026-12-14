@@ -83,6 +83,8 @@ struct ViewTick {
     explore: bool,
     tree_split: u16,
     preview_split: u16,
+    widen_tree: bool,
+    tree_hold: bool,
     toasts: usize,
     leader: Leader,
     git_state: dd_vault_core::GitState,
@@ -181,6 +183,8 @@ impl ViewTick {
             explore: app.explore,
             tree_split: app.tree_split,
             preview_split: app.preview_split,
+            widen_tree: app.widen_tree,
+            tree_hold: app.tree_hold,
             toasts: app.toasts.len(),
             leader: app.leader,
             git_state: app.git.state,
@@ -1585,6 +1589,7 @@ fn apply_split_drag(app: &mut App, x: u16, y: u16) {
             let origin = app.tree_area.x;
             let max = app.body_width.saturating_sub(20).max(12);
             app.tree_split = x.saturating_sub(origin).clamp(12, max);
+            app.tree_hold = true;
         }
         Some(SplitDrag::Preview) => {
             let bottom = app.preview_area.y + app.preview_area.height;

@@ -44,6 +44,7 @@ pub enum SettingId {
     FocusMode,
     Zen,
     Explore,
+    WidenTree,
     AiEnabled,
     AiProvider(&'static str),
     AiModel,
@@ -127,6 +128,13 @@ const WINDOW: &[SettingRow] = &[
         title: "Show tree",
         detail: "Forces the folder list on, including in focus and zen.",
         keys: "<Space>e",
+    },
+    SettingRow {
+        id: SettingId::WidenTree,
+        page: SettingsPage::Window,
+        title: "Widen tree on focus",
+        detail: "Grows the folder list while it is focused. Saved with this vault.",
+        keys: "",
     },
 ];
 
