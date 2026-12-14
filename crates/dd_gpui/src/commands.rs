@@ -228,6 +228,16 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "",
     },
     PaletteItem {
+        id: "move",
+        label: "Move to…",
+        keys: "m",
+    },
+    PaletteItem {
+        id: "undo-move",
+        label: "Undo move",
+        keys: "",
+    },
+    PaletteItem {
         id: "new",
         label: "New file in tree",
         keys: "a",
@@ -287,6 +297,8 @@ pub enum PaletteAction {
     Explore,
     Collapse,
     Reveal,
+    Move,
+    UndoMove,
     Later,
 }
 
@@ -323,6 +335,8 @@ pub fn palette_action(id: &str) -> PaletteAction {
         "explore" => PaletteAction::Explore,
         "collapse" => PaletteAction::Collapse,
         "reveal" => PaletteAction::Reveal,
+        "move" => PaletteAction::Move,
+        "undo-move" => PaletteAction::UndoMove,
         _ => PaletteAction::Later,
     }
 }
@@ -535,6 +549,8 @@ mod tests {
         assert_eq!(palette_action("explore"), PaletteAction::Explore);
         assert_eq!(palette_action("collapse"), PaletteAction::Collapse);
         assert_eq!(palette_action("reveal"), PaletteAction::Reveal);
+        assert_eq!(palette_action("move"), PaletteAction::Move);
+        assert_eq!(palette_action("undo-move"), PaletteAction::UndoMove);
         assert_eq!(palette_action("help"), PaletteAction::Help);
         assert_eq!(palette_action("theme"), PaletteAction::Theme);
         assert_eq!(palette_action("missing"), PaletteAction::Later);

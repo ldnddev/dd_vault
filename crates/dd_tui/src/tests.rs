@@ -233,7 +233,7 @@ fn footer_follows_pane_mode_and_leader() {
     });
     assert_eq!(
         app.footer_hint(120),
-        "F1: Settings  j/k: Move  Enter: Open  a: New  h/l: Folder  /: Filter  AI off  Ctrl+Q: Quit"
+        "F1: Settings  j/k: Move  Enter: Open  a: New  h/l: Folder  /: Filter  m: Move  AI off  Ctrl+Q: Quit"
     );
     assert_eq!(
         app.footer_hint(60),
@@ -698,6 +698,97 @@ fn hex_click_places_the_caret() {
     let editor = app.theme_editor.as_ref().expect("editor");
     assert!(editor.editing_hex);
     assert_eq!(editor.hex_cursor, 0);
+}
+
+#[test]
+fn move_rewrites_a_relative_link_and_undoes_both() {
+    let (dir, mut app) = vault_app();
+    let root = dir.path().join("notes");
+    std::fs::write(root.join("notes/log.md"), "[hi](hello.md)\n").expect("log");
+    app.reload_tree();
+    app.pane = Pane::Tree;
+    let notes = app
+        .tree
+        .visible()
+        .iter()
+        .position(|row| row.name == "notes/")
+        .expect("notes");
+    app.tree.selected = notes;
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.message.contains("Move one file")),
+        "{:?}",
+        app.toasts
+    );
+
+    let hello = app
+        .tree
+        .visible()
+        .iter()
+        .position(|row| row.name == "hello.md")
+        .expect("hello");
+    app.tree.selected = hello;
+    send_key(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(app.tree.filtering);
+    assert!(app.tree.filter.contains('m'));
+    assert!(app.modal.is_none());
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.tree.filtering);
+
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(matches!(app.modal, Some(Modal::MoveTo { .. })));
+    for ch in "assets".chars() {
+        send_key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                kind: ConfirmKind::MoveReady { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        app.modal
+    );
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(root.join("notes/hello.md").is_file());
+    assert!(!root.join("assets/hello.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes/log.md")).expect("log"),
+        "[hi](hello.md)\n"
+    );
+
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    for ch in "assets".chars() {
+        send_key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(root.join("assets/hello.md").is_file());
+    assert!(!root.join("notes/hello.md").exists());
+    let log = std::fs::read_to_string(root.join("notes/log.md")).expect("log");
+    assert!(log.contains("../assets/hello.md"), "{log}");
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.message.contains("Undo move")),
+        "{:?}",
+        app.toasts
+    );
+    assert!(app.undo_move.is_some());
+    app.undo_last_move();
+    assert!(root.join("notes/hello.md").is_file());
+    assert!(!root.join("assets/hello.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes/log.md")).expect("log"),
+        "[hi](hello.md)\n"
+    );
 }
 
 #[test]
@@ -3269,7 +3360,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("31 of 31"), "{palette}");
+    assert!(palette.contains("33 of 33"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

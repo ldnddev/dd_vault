@@ -542,6 +542,29 @@ fn mouse_hits_use_display_columns() {
 }
 
 #[test]
+fn splice_document_keeps_the_previous_text_on_undo() {
+    let mut editor = Editor::empty();
+    editor.handle(Key::Char('i'));
+    for ch in "hello".chars() {
+        editor.handle(Key::Char(ch));
+    }
+    editor.handle(Key::Esc);
+    editor.mark_saved();
+    editor.handle(Key::Char('i'));
+    editor.handle(Key::Char('!'));
+    editor.handle(Key::Esc);
+    assert!(editor.dirty);
+    editor.splice_document("hello!\nlinked");
+    assert_eq!(editor.text(), "hello!\nlinked");
+    assert!(editor.dirty);
+    assert!(editor.cursor() <= editor.text().chars().count());
+    editor.handle(Key::Char('u'));
+    assert_eq!(editor.text(), "hell!o");
+    editor.handle(Key::Ctrl('r'));
+    assert_eq!(editor.text(), "hello!\nlinked");
+}
+
+#[test]
 fn undo_back_to_the_save_clears_the_marker() {
     let mut e = Editor::empty();
     e.handle(Key::Char('i'));

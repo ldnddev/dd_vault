@@ -25,6 +25,11 @@ thread_local! {
     static FAIL_REPLACE: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_MOVE_RENAME: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The next atomic replace fails after the temporary file is written.
 ///
 /// Tests in other crates call this. A release build leaves the flag unset.
@@ -40,6 +45,29 @@ fn take_replace_failure() -> bool {
         }
         fail
     })
+}
+
+/// The next [`move_entry`] rename fails before the file is moved.
+#[cfg(test)]
+pub(crate) fn fail_next_move_rename() {
+    FAIL_MOVE_RENAME.with(|flag| flag.set(true));
+}
+
+fn take_move_rename_failure() -> bool {
+    #[cfg(test)]
+    {
+        FAIL_MOVE_RENAME.with(|flag| {
+            let fail = flag.get();
+            if fail {
+                flag.set(false);
+            }
+            fail
+        })
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 pub fn validate_entry_name(name: &str) -> Result<(), Error> {
@@ -188,6 +216,72 @@ pub fn rename_entry(root: &Path, from_rel: &Path, new_name: &str) -> Result<Path
     }
     fs::rename(&from, &dest)?;
     Ok(dest)
+}
+
+/// Move one file into `dest_dir` under `new_name`.
+///
+/// `rename_entry` stays a same-folder rename. An empty `dest_dir` is the vault
+/// root. The destination is never replaced.
+pub fn move_entry(
+    root: &Path,
+    from_rel: &Path,
+    dest_dir: &Path,
+    new_name: &str,
+) -> Result<PathBuf, Error> {
+    validate_entry_name(new_name)?;
+    if protected_rel(from_rel) || protected_rel(dest_dir) {
+        return Err(Error::OutsideVault(from_rel.display().to_string()));
+    }
+    let from = vault_entry(root, from_rel)?;
+    let from_meta = fs::symlink_metadata(&from).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Error::NotFound(from.clone())
+        } else {
+            Error::Io(err)
+        }
+    })?;
+    if from_meta.is_dir() {
+        return Err(Error::InvalidEntryName(from_rel.display().to_string()));
+    }
+    let parent = if dest_dir.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        let dir = vault_entry(root, dest_dir)?;
+        let meta = fs::symlink_metadata(&dir).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                Error::NotFound(dir.clone())
+            } else {
+                Error::Io(err)
+            }
+        })?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(Error::NotDirectory(dir));
+        }
+        dir
+    };
+    let dest = parent.join(new_name);
+    if from == dest {
+        return Ok(dest);
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err(Error::AlreadyExists(dest));
+    }
+    if take_move_rename_failure() {
+        return Err(Error::Io(std::io::Error::other("injected rename failure")));
+    }
+    fs::rename(&from, &dest)?;
+    Ok(dest)
+}
+
+fn protected_rel(rel: &Path) -> bool {
+    rel.components().any(|component| match component {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            crate::skip::skip_dir_name(&name) || crate::skip::skip_file_name(&name)
+        }
+        Component::ParentDir | Component::RootDir | Component::Prefix(_) => true,
+        Component::CurDir => false,
+    })
 }
 
 /// Move `rel` into `meta_dir/trash` so it can be restored.

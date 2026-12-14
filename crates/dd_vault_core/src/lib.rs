@@ -8,6 +8,7 @@ mod git;
 mod guard;
 mod index;
 mod jump;
+mod move_links;
 mod open_ext;
 mod parse;
 mod paths;
@@ -24,10 +25,10 @@ pub use daily::{daily_rel, ensure_daily, today_ymd};
 pub use error::Error;
 pub use fs_ops::{
     confined_path, count_entry_files, create_dir, create_file, delete_entry, fail_next_replace,
-    notes_file_rel, read_prefix_nofollow, read_vault_bytes, read_vault_text, rel_from_root,
-    remap_moved_path, rename_entry, resolve_inside, restore_trash, symlink_target_escapes,
-    trash_entry, validate_entry_name, vault_entry, wikilink_new_rel, write_vault_file,
-    write_vault_nofollow, TrashRestore,
+    move_entry, notes_file_rel, read_prefix_nofollow, read_vault_bytes, read_vault_text,
+    rel_from_root, remap_moved_path, rename_entry, resolve_inside, restore_trash,
+    symlink_target_escapes, trash_entry, validate_entry_name, vault_entry, wikilink_new_rel,
+    write_vault_file, write_vault_nofollow, TrashRestore,
 };
 pub use git::{
     commit, load_secret_patterns, pull, push, status, usable_credentials, GitCtx, GitOpResult,
@@ -39,6 +40,11 @@ pub use guard::{
 };
 pub use index::{marked_parts, FileHit, Index, ResolvedLink};
 pub use jump::{Jump, JumpList};
+pub use move_links::{
+    apply_move, apply_rewrites, drag_started, filter_folders, folder_label, hover_ready, plan_move,
+    undo_move, vault_folders, AmbiguousLink, AppliedMove, DestChange, DraftUpdate, DragPlace,
+    MoveError, MovePlan, NoteRewrite, OpenDraft, UndoFile, UndoMove, DRAG_EXPAND_MS,
+};
 pub use open_ext::{external_open_target, launch_default_app};
 pub use parse::{
     is_external_url, link_at, located_links, parse_note, LinkKind, LocatedLink, ParsedLink,

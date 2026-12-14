@@ -115,6 +115,14 @@ pub enum Modal {
         title: String,
         message: String,
     },
+    /// Folder picker for Move to…. The tree stays where it was.
+    MoveTo {
+        from: PathBuf,
+        query: String,
+        cursor: usize,
+        selected: usize,
+        folders: Vec<PathBuf>,
+    },
     Palette {
         query: String,
         cursor: usize,
@@ -162,6 +170,11 @@ pub enum PromptKind {
     SaveAs,
     /// Name for a note that does not exist yet.
     NewNote,
+    /// New file name when the destination already has this name.
+    MoveRename {
+        from: PathBuf,
+        dest_dir: PathBuf,
+    },
 }
 
 /// Why a confirm is about to create or save a note.
@@ -218,6 +231,23 @@ pub enum ConfirmKind {
     PlaceNote {
         rel: PathBuf,
         source: NoteSource,
+    },
+    /// The link check is clean. Nothing is written until this is accepted.
+    MoveReady {
+        plan: dd_vault_core::MovePlan,
+    },
+    /// Old and new destinations, grouped by note.
+    MoveReview {
+        plan: dd_vault_core::MovePlan,
+    },
+    /// The destination name is taken. `y` does not replace it.
+    MoveCollision {
+        from: PathBuf,
+        dest_dir: PathBuf,
+    },
+    /// Ambiguous or unreadable links. Nothing is written.
+    MoveBlocked {
+        plan: dd_vault_core::MovePlan,
     },
 }
 
@@ -397,6 +427,10 @@ pub struct App {
     pub widen_tree: bool,
     /// A divider drag this visit. The overlay stays off until the pane or width changes.
     pub tree_hold: bool,
+    /// Click targets for the Move to… folder list. Filled while that dialog is drawn.
+    pub(crate) move_rows: Vec<(Rect, usize)>,
+    /// The last move, so Undo move can put the file and the links back together.
+    pub undo_move: Option<dd_vault_core::UndoMove>,
     pub split_drag: Option<SplitDrag>,
     pub body_width: u16,
     pub jumps: JumpList,
@@ -580,6 +614,8 @@ impl App {
             preview_split: 0,
             widen_tree: true,
             tree_hold: false,
+            move_rows: Vec::new(),
+            undo_move: None,
             split_drag: None,
             body_width: 120,
             jumps: JumpList::default(),
@@ -645,6 +681,7 @@ impl App {
         self.preview_split = 0;
         self.widen_tree = true;
         self.tree_hold = false;
+        self.undo_move = None;
         self.preview_scroll = 0;
         self.registry.register(&vault);
         self.persist_registry();
@@ -1768,6 +1805,7 @@ impl App {
                 "a: New",
                 "h/l: Folder",
                 "/: Filter",
+                "m: Move",
             ],
             Pane::Preview => {
                 let mut hints = vec!["j/k: Scroll", "g/G: Ends", "Ctrl+click: Open"];

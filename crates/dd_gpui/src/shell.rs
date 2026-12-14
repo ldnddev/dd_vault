@@ -11,13 +11,14 @@ use dd_edit::{
 };
 use dd_render::encode_png_rgba;
 use dd_vault_core::{
-    FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, NodeKind, Paths, Registry,
-    ReindexReport, ResolvedLink, Session, TreeState, Vault, VaultConfig, confined_path,
+    FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, MovePlan, NodeKind, Paths, Registry,
+    ReindexReport, ResolvedLink, Session, TreeState, UndoMove, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
-    focused_tree_cols, is_external_url, launch_default_app, link_at, load_secret_patterns,
-    marked_parts, middle_ellipsis, notes_file_rel, parse_note, read_vault_bytes, read_vault_text,
-    remap_moved_path, rename_entry, status, today_ymd, trash_entry, tree_title_text,
-    usable_credentials, validate_entry_name, wikilink_new_rel, write_vault_file,
+    filter_folders, focused_tree_cols, folder_label, is_external_url, launch_default_app, link_at,
+    load_secret_patterns, marked_parts, middle_ellipsis, notes_file_rel, parse_note,
+    read_vault_bytes, read_vault_text, remap_moved_path, rename_entry, status, today_ymd,
+    trash_entry, tree_title_text, usable_credentials, validate_entry_name, wikilink_new_rel,
+    write_vault_file,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -67,6 +68,9 @@ use crate::preview::{
 use crate::scroll::{ScrollPort, index_at, offset_for_thumb, rows_viewport_px, thumb_geom};
 use crate::settings::{FontSlot, SettingId, SettingRow, SettingsPage};
 use crate::watch::{VaultWatch, watch_rel};
+
+#[path = "move_ui.rs"]
+mod move_ui;
 
 const MAX_OPEN_BYTES: u64 = 2_000_000;
 
@@ -194,6 +198,27 @@ enum Confirm {
         rel: PathBuf,
         source: NoteSource,
     },
+    /// The link check is clean. Nothing is written until this is accepted.
+    MoveReady {
+        plan: MovePlan,
+        message: String,
+    },
+    /// Old and new destinations, grouped by note.
+    MoveReview {
+        plan: MovePlan,
+        message: String,
+    },
+    /// The destination name is taken. `y` does not replace it.
+    MoveCollision {
+        from: PathBuf,
+        dest_dir: PathBuf,
+        message: String,
+    },
+    /// Ambiguous or unreadable links. Nothing is written.
+    MoveBlocked {
+        plan: MovePlan,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,15 +230,30 @@ enum NoteSource {
 
 #[derive(Clone)]
 enum PromptKind {
-    New { parent: PathBuf },
-    Rename { rel: PathBuf },
-    GitCommit { then_push: bool },
+    New {
+        parent: PathBuf,
+    },
+    Rename {
+        rel: PathBuf,
+    },
+    GitCommit {
+        then_push: bool,
+    },
     AiProvider,
-    AiKey { then_enable: bool },
+    AiKey {
+        then_enable: bool,
+    },
     AiModel,
-    VaultPath { create: bool },
+    VaultPath {
+        create: bool,
+    },
     SaveAs,
     NewNote,
+    /// New file name when the destination already has this name.
+    MoveRename {
+        from: PathBuf,
+        dest_dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +287,18 @@ enum Overlay {
     Notice {
         title: String,
         message: String,
+    },
+    /// Folder picker. The tree stays where it was.
+    MoveTo {
+        from: PathBuf,
+        query: String,
+        cursor: usize,
+        selected: usize,
+        folders: Vec<PathBuf>,
+    },
+    /// Right-click on a file. One row starts Move to….
+    FileMenu {
+        rel: PathBuf,
     },
 }
 
@@ -379,6 +431,10 @@ pub struct Shell {
     tree_hold: bool,
     /// Last tree click: path, and whether it hit the triangle.
     tree_click: Option<(PathBuf, bool)>,
+    file_drag: Option<move_ui::FileDrag>,
+    /// Folder under the pointer while a file is dragged. Empty is the vault root.
+    drop_rel: Option<PathBuf>,
+    undo_move: Option<UndoMove>,
 }
 
 #[derive(Clone)]
@@ -386,6 +442,7 @@ struct TreeRow {
     label: String,
     selected: bool,
     color: u32,
+    drop_here: bool,
 }
 
 struct NotesView {
@@ -478,6 +535,7 @@ struct Frame {
     toasts: Vec<ToastPaint>,
     live_pointer: bool,
     split_cursor: Option<SplitDrag>,
+    drag_label: Option<(String, f32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -745,6 +803,9 @@ impl Shell {
             tree_px: 0.,
             tree_hold: false,
             tree_click: None,
+            file_drag: None,
+            drop_rel: None,
+            undo_move: None,
         };
         if shell.open.as_ref().is_some_and(|open| open.zen) {
             shell.ai.collapse();
@@ -936,6 +997,7 @@ impl Shell {
             toasts,
             live_pointer: self.open.is_some() && !self.modal_up(),
             split_cursor: self.split_drag,
+            drag_label: self.drag_label(),
         }
     }
 
@@ -994,6 +1056,7 @@ impl Shell {
         self.adopt_tree_scroll();
         let char_w = self.char_w;
         let tree_px = self.tree_px;
+        let drop_rel = self.drop_rel.clone();
         let open = self.open.as_mut().expect("vault");
         let visible = open.tree.visible();
         let max_scroll = visible.len().saturating_sub(rows_fit.max(1));
@@ -1046,6 +1109,10 @@ impl Shell {
                     label: format!("{}{name}", row.prefix),
                     selected: i == selected,
                     color,
+                    drop_here: drop_rel.as_ref().is_some_and(|dest| {
+                        (dest.as_os_str().is_empty() && row.root)
+                            || (row.kind == NodeKind::Dir && row.rel == *dest)
+                    }),
                 }
             })
             .collect();
@@ -1572,6 +1639,16 @@ impl Shell {
                 }) => "y save    n cancel    Esc cancel".into(),
                 Some(Confirm::PlaceNote { .. }) => "y create    n cancel    Esc cancel".into(),
                 Some(Confirm::Navigate(_)) => "y discard    n keep    Esc cancel".into(),
+                Some(Confirm::MoveReady { .. }) => {
+                    "y move and update    r review    Esc cancel".into()
+                }
+                Some(Confirm::MoveReview { .. }) => {
+                    "y move and update    Esc back    n cancel".into()
+                }
+                Some(Confirm::MoveCollision { .. }) => {
+                    "r rename and move    f another folder    Esc cancel".into()
+                }
+                Some(Confirm::MoveBlocked { .. }) => "r retry    Esc cancel".into(),
                 None => "y discard    n keep    Esc cancel".into(),
             };
         }
@@ -1719,6 +1796,8 @@ impl Shell {
                 Some("c: Create vault    o: Open vault    Enter: Open    d forget    Esc close")
             }
             Some(Overlay::Notice { .. }) => Some("Esc close"),
+            Some(Overlay::MoveTo { .. }) => Some("↑↓ choose    Enter move    Esc cancel"),
+            Some(Overlay::FileMenu { .. }) => Some("Enter move    Esc cancel"),
             None => None,
         }
     }
@@ -1794,6 +1873,12 @@ impl Shell {
                 };
                 Some(format!("{verb} {}?", rel.display()))
             }
+            Some(
+                Confirm::MoveReady { message, .. }
+                | Confirm::MoveReview { message, .. }
+                | Confirm::MoveCollision { message, .. }
+                | Confirm::MoveBlocked { message, .. },
+            ) => Some(message.clone()),
             None => None,
         }
     }
@@ -1941,6 +2026,14 @@ impl Shell {
             return Effect::None;
         }
         let on_tree = self.open.as_ref().is_some_and(|open| open.pane_tree);
+        if press.key == "escape" && self.file_drag.is_some() {
+            if self.dragging_file() {
+                self.cancel_file_drag();
+                return Effect::None;
+            }
+            self.file_drag = None;
+            self.drop_rel = None;
+        }
         if on_tree && press.key == "escape" {
             let narrow = (1..80).contains(&self.body_cols);
             if let Some(open) = &mut self.open {
@@ -1987,7 +2080,11 @@ impl Shell {
                     | Confirm::DiskConflict { .. }
                     | Confirm::AiReview
                     | Confirm::Delete { .. }
-                    | Confirm::SaveFailed { .. },
+                    | Confirm::SaveFailed { .. }
+                    | Confirm::MoveReady { .. }
+                    | Confirm::MoveReview { .. }
+                    | Confirm::MoveCollision { .. }
+                    | Confirm::MoveBlocked { .. },
             )
         ) {
             return self.handle_choice(press);
@@ -2056,6 +2153,12 @@ impl Shell {
                 Effect::None
             }
             Some(Confirm::PlaceNote { rel, source }) => self.place_note(rel, source),
+            Some(
+                Confirm::MoveReady { .. }
+                | Confirm::MoveReview { .. }
+                | Confirm::MoveCollision { .. }
+                | Confirm::MoveBlocked { .. },
+            ) => Effect::None,
             None => Effect::None,
         };
         self.flush_disk_prompt();
@@ -2158,6 +2261,46 @@ impl Shell {
                 }
                 _ => Effect::None,
             },
+            Some(Confirm::MoveReady { .. }) => {
+                let enter = matches!(press.key, "enter" | "return");
+                if letter == Some('y') || enter {
+                    self.apply_planned_move();
+                } else if letter == Some('r') {
+                    self.review_planned_move();
+                } else if escape || letter == Some('n') {
+                    self.confirm = None;
+                }
+                Effect::None
+            }
+            Some(Confirm::MoveReview { .. }) => {
+                let enter = matches!(press.key, "enter" | "return");
+                if letter == Some('y') || enter {
+                    self.apply_planned_move();
+                } else if escape {
+                    self.back_to_summary();
+                } else if letter == Some('n') {
+                    self.confirm = None;
+                }
+                Effect::None
+            }
+            Some(Confirm::MoveCollision { .. }) => {
+                if letter == Some('r') {
+                    self.begin_move_rename();
+                } else if letter == Some('f') {
+                    self.reopen_move_picker();
+                } else if escape || letter == Some('n') {
+                    self.confirm = None;
+                }
+                Effect::None
+            }
+            Some(Confirm::MoveBlocked { .. }) => {
+                if letter == Some('r') {
+                    self.retry_blocked();
+                } else if escape || letter == Some('n') {
+                    self.confirm = None;
+                }
+                Effect::None
+            }
             _ => Effect::None,
         }
     }
@@ -2260,6 +2403,9 @@ impl Shell {
         self.status = watch_status;
         self.preview_cache = None;
         self.tree_hold = false;
+        self.file_drag = None;
+        self.drop_rel = None;
+        self.undo_move = None;
         self.open = Some(open);
         self.queue_reindex();
     }
@@ -2488,6 +2634,7 @@ impl Shell {
             TreeKey::New => return self.begin_new(),
             TreeKey::Rename => return self.begin_rename(),
             TreeKey::Delete => return self.begin_delete(),
+            TreeKey::MoveFile => return self.begin_move(),
             TreeKey::Ignore => {}
         }
         Effect::None
@@ -2818,6 +2965,9 @@ impl Shell {
                 self.status = watch_status;
                 self.preview_cache = None;
                 self.tree_hold = false;
+                self.file_drag = None;
+                self.drop_rel = None;
+                self.undo_move = None;
                 self.open = Some(open);
                 self.queue_reindex();
             }
@@ -2826,6 +2976,15 @@ impl Shell {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Right {
+            if !self.modal_up() {
+                let x = event.position.x / px(1.);
+                let y = event.position.y / px(1.);
+                self.right_click_file(x, y);
+            }
+            cx.notify();
+            return;
+        }
         if event.button != MouseButton::Left {
             return;
         }
@@ -2928,6 +3087,7 @@ impl Shell {
             Some(Overlay::Prompt { draft, cursor, .. }) => *cursor = line_click(draft, col),
             Some(Overlay::Finder { query, cursor, .. }) => *cursor = line_click(query, col),
             Some(Overlay::Palette { query, cursor, .. }) => *cursor = line_click(query, col),
+            Some(Overlay::MoveTo { query, cursor, .. }) => *cursor = line_click(query, col),
             _ => {}
         }
     }
@@ -2976,6 +3136,13 @@ impl Shell {
             }
             return;
         }
+        if self.file_drag.is_some() && event.dragging() {
+            let x = event.position.x / px(1.);
+            let y = event.position.y / px(1.);
+            self.drag_file(x, y);
+            cx.notify();
+            return;
+        }
         if self.modal_up() || !event.dragging() || self.drag.is_none() {
             return;
         }
@@ -3010,6 +3177,11 @@ impl Shell {
         }
         if self.split_drag.take().is_some() {
             self.persist();
+            cx.notify();
+            return;
+        }
+        if self.file_drag.is_some() {
+            self.finish_file_drag();
             cx.notify();
             return;
         }
@@ -3065,24 +3237,30 @@ impl Shell {
             rows.get(index).map(|row| {
                 let triangle = x < row.prefix.chars().count() as f32;
                 open.tree.selected = index;
-                (row.rel.clone(), triangle)
+                (row.rel.clone(), triangle, row.root, row.kind)
             })
         };
-        let Some((rel, triangle)) = hit else {
+        let Some((rel, triangle, root, kind)) = hit else {
             return;
         };
         let same = event.click_count >= 2
             && previous
                 .as_ref()
                 .is_some_and(|(prev, part)| prev == &rel && *part == triangle);
-        self.tree_click = Some((rel, triangle));
+        let draggable = !triangle && !root && kind != NodeKind::Dir;
+        self.tree_click = Some((rel.clone(), triangle));
         if triangle
             && !same
             && let Some(open) = &mut self.open
         {
             open.tree.toggle_at(index);
-        } else if !triangle && same {
+        } else if !triangle && same && !draggable {
             self.activate_tree();
+        }
+        if draggable {
+            let x = event.position.x / px(1.);
+            let y = event.position.y / px(1.);
+            self.arm_file_drag(rel, x, y, same);
         }
     }
 
@@ -3956,6 +4134,12 @@ impl Shell {
         } else if matches!(self.overlay, Some(Overlay::Notice { .. })) {
             self.handle_notice_key(press);
             Effect::None
+        } else if matches!(self.overlay, Some(Overlay::MoveTo { .. })) {
+            self.handle_move_key(press);
+            Effect::None
+        } else if matches!(self.overlay, Some(Overlay::FileMenu { .. })) {
+            self.handle_file_menu(press);
+            Effect::None
         } else {
             Effect::None
         };
@@ -4023,6 +4207,9 @@ impl Shell {
             PromptKind::VaultPath { create } => self.submit_vault_path(&draft, create),
             PromptKind::SaveAs => self.submit_note_name(&draft, NoteSource::Draft),
             PromptKind::NewNote => self.submit_note_name(&draft, NoteSource::New),
+            PromptKind::MoveRename { from, dest_dir } => {
+                self.submit_move_rename(from, dest_dir, &draft);
+            }
         }
     }
 
@@ -4236,6 +4423,10 @@ impl Shell {
             PaletteAction::Explore => self.toggle_explore(),
             PaletteAction::Collapse => self.collapse_tree(),
             PaletteAction::Reveal => self.reveal_current(),
+            PaletteAction::Move => {
+                self.begin_move();
+            }
+            PaletteAction::UndoMove => self.undo_last_move(),
             PaletteAction::Later => self.later(),
         }
         Effect::None
@@ -4301,6 +4492,17 @@ impl Shell {
     }
 
     fn choose_overlay_row(&mut self, index: usize, clicks: usize) -> Effect {
+        if matches!(self.overlay, Some(Overlay::FileMenu { .. })) {
+            self.begin_move_from_menu();
+            return Effect::None;
+        }
+        if let Some(Overlay::MoveTo { selected, .. }) = &mut self.overlay {
+            *selected = index;
+            if clicks >= 2 {
+                self.accept_move_dest();
+            }
+            return Effect::None;
+        }
         match &mut self.overlay {
             Some(Overlay::Finder { selected, .. }) => *selected = index,
             Some(Overlay::Palette { selected, .. }) => *selected = index,
@@ -5191,6 +5393,7 @@ impl Shell {
                     PromptKind::VaultPath { create: false } => "Open a vault".to_string(),
                     PromptKind::SaveAs => "Save as notes/".to_string(),
                     PromptKind::NewNote => "New note in notes/".to_string(),
+                    PromptKind::MoveRename { .. } => "New file name".to_string(),
                 };
                 let query_mask = matches!(kind, PromptKind::AiKey { .. });
                 Some(OverlayView {
@@ -5312,6 +5515,65 @@ impl Shell {
                     })
                     .collect(),
                 warn: true,
+            }),
+            Some(Overlay::MoveTo {
+                from,
+                query,
+                cursor,
+                selected,
+                folders,
+            }) => {
+                let hits = filter_folders(folders, query);
+                let file_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| from.display().to_string());
+                let to = hits
+                    .get(*selected)
+                    .map(|dest| {
+                        let folder = folder_label(dest);
+                        if folder == "/" {
+                            file_name.clone()
+                        } else {
+                            format!("{folder}{file_name}")
+                        }
+                    })
+                    .unwrap_or_else(|| "choose a folder".to_string());
+                let mut lines = vec![OverlayLine {
+                    text: format!("To  {to}"),
+                    selected: false,
+                    index: None,
+                }];
+                if hits.is_empty() {
+                    lines.push(OverlayLine {
+                        text: "No matching folders".to_string(),
+                        selected: false,
+                        index: None,
+                    });
+                } else {
+                    let labels: Vec<String> = hits.iter().map(|dest| folder_label(dest)).collect();
+                    lines.extend(windowed(&labels, *selected));
+                }
+                Some(OverlayView {
+                    title: format!("Move {file_name}"),
+                    query: query.clone(),
+                    query_cursor: Some(*cursor),
+                    query_mask: false,
+                    lines,
+                    warn: false,
+                })
+            }
+            Some(Overlay::FileMenu { rel }) => Some(OverlayView {
+                title: format!("Move {}", rel.display()),
+                query: String::new(),
+                query_cursor: None,
+                query_mask: false,
+                lines: vec![OverlayLine {
+                    text: "Move to…".to_string(),
+                    selected: true,
+                    index: Some(0),
+                }],
+                warn: false,
             }),
         }
     }
@@ -5723,6 +5985,16 @@ impl Shell {
             Some(Overlay::Palette { query, cursor, .. }) if !text.is_empty() => {
                 line_insert_str(query, cursor, &text);
                 Which::Palette
+            }
+            Some(Overlay::MoveTo {
+                query,
+                cursor,
+                selected,
+                ..
+            }) if !text.is_empty() => {
+                line_insert_str(query, cursor, &text);
+                *selected = 0;
+                Which::Done
             }
             Some(_) => Which::Done,
             None => return,
@@ -7489,6 +7761,7 @@ impl Render for Shell {
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
@@ -7570,6 +7843,22 @@ impl Render for Shell {
                     &frame.confirm_buttons,
                     entity.clone(),
                 ))
+            })
+            .when(frame.drag_label.is_some(), |this| {
+                let (text, x, y) = frame.drag_label.clone().unwrap_or_default();
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(x + 16.))
+                        .top(px(y + 8.))
+                        .px(px(6.))
+                        .bg(rgb(theme.modal_background))
+                        .text_color(rgb(theme.modal_text))
+                        .border_1()
+                        .border_color(rgb(theme.border_active))
+                        .whitespace_nowrap()
+                        .child(text),
+                )
             })
             .when(!frame.toasts.is_empty(), |this| {
                 let lift = if frame.confirm.is_some() {
@@ -7675,6 +7964,22 @@ fn confirm_buttons(confirm: &Confirm) -> Vec<ConfirmButton> {
         } => &[("Save", "y"), ("Cancel", "n")],
         Confirm::PlaceNote { .. } => &[("Create", "y"), ("Cancel", "n")],
         Confirm::Navigate(_) => &[("Discard", "y"), ("Keep", "n")],
+        Confirm::MoveReady { .. } => &[
+            ("Move and update links", "y"),
+            ("Review changes", "r"),
+            ("Cancel", "escape"),
+        ],
+        Confirm::MoveReview { .. } => &[
+            ("Move and update links", "y"),
+            ("Back", "escape"),
+            ("Cancel", "n"),
+        ],
+        Confirm::MoveCollision { .. } => &[
+            ("Rename and move", "r"),
+            ("Another folder", "f"),
+            ("Cancel", "escape"),
+        ],
+        Confirm::MoveBlocked { .. } => &[("Retry", "r"), ("Cancel", "escape")],
     };
     pairs
         .iter()
@@ -8142,6 +8447,9 @@ fn tree_rows(theme: &GuiTheme, tree: &TreeView, entity: Entity<Shell>) -> gpui::
                 .pl(px(4.))
                 .pr(px(4. + BAR_W))
                 .when(row.selected && tree.focused, |line| {
+                    line.bg(rgb(theme.selected_background))
+                })
+                .when(row.drop_here, |line| {
                     line.bg(rgb(theme.selected_background))
                 })
                 .text_color(rgb(row.color))
@@ -9252,7 +9560,7 @@ fn prompt_hint(kind: &PromptKind) -> &'static str {
         PromptKind::AiProvider => "provider id    Enter accept    Esc cancel",
         PromptKind::AiKey { .. } => "paste a key    Enter save    Esc cancel",
         PromptKind::AiModel => "model id    Enter accept    Esc cancel",
-        PromptKind::New { .. } | PromptKind::Rename { .. } => {
+        PromptKind::New { .. } | PromptKind::Rename { .. } | PromptKind::MoveRename { .. } => {
             "type a name    Enter accept    Esc cancel"
         }
         PromptKind::VaultPath { .. } => "path    Enter accept    Esc cancel",

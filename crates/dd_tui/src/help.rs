@@ -171,6 +171,7 @@ pub fn build_help_text(theme: &AppTheme, width: usize) -> Text<'static> {
             ("a", "New file in the selected folder, or beside a file"),
             ("r", "Rename the selected path"),
             ("d", "Delete the selected path (confirm)"),
+            ("m", "Move the selected file"),
             ("Esc", "Leave the tree"),
         ],
         h_style,

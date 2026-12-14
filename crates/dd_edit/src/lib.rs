@@ -883,6 +883,22 @@ impl Editor {
         self.undo_at = self.undo.len() - 1;
     }
 
+    /// Replace the whole note for a vault move. One undo step returns the
+    /// previous text. The caret and scroll stay, clamped to the new document.
+    pub fn splice_document(&mut self, text: &str) {
+        self.snapshot();
+        self.rope = Rope::from(text);
+        let len = self.rope.len_chars();
+        self.cursor = self.cursor.min(len);
+        if let Some(anchor) = self.visual_anchor {
+            self.visual_anchor = Some(anchor.min(len));
+        }
+        self.undo.push((self.rope.clone(), self.cursor));
+        self.undo_at = self.undo.len() - 1;
+        self.dirty = self.differs_from_save();
+        self.sync_col();
+    }
+
     fn handle_insert(&mut self, key: Key) -> Action {
         match key {
             Key::Esc => {

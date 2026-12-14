@@ -32,6 +32,7 @@ pub enum TreeKey {
     New,
     Rename,
     Delete,
+    MoveFile,
     Ignore,
 }
 
@@ -120,6 +121,7 @@ pub fn tree_key(press: KeyPress<'_>) -> TreeKey {
         "a" => TreeKey::New,
         "r" => TreeKey::Rename,
         "d" => TreeKey::Delete,
+        "m" => TreeKey::MoveFile,
         _ => match press.key_char {
             Some("j") => TreeKey::Move(1),
             Some("k") => TreeKey::Move(-1),
@@ -131,6 +133,7 @@ pub fn tree_key(press: KeyPress<'_>) -> TreeKey {
             Some("a") => TreeKey::New,
             Some("r") => TreeKey::Rename,
             Some("d") => TreeKey::Delete,
+            Some("m") => TreeKey::MoveFile,
             _ => TreeKey::Ignore,
         },
     }
@@ -303,6 +306,7 @@ mod tests {
         assert_eq!(tree_key(press("a", Some("a"), false)), TreeKey::New);
         assert_eq!(tree_key(press("r", Some("r"), false)), TreeKey::Rename);
         assert_eq!(tree_key(press("d", Some("d"), false)), TreeKey::Delete);
+        assert_eq!(tree_key(press("m", Some("m"), false)), TreeKey::MoveFile);
         assert_eq!(picker_key(press("d", Some("d"), false)), PickerKey::Forget);
         assert_eq!(picker_key(press("c", Some("c"), false)), PickerKey::Create);
         assert_eq!(

@@ -124,7 +124,8 @@ impl App {
             | PromptKind::Rename { .. }
             | PromptKind::GitCommit { .. }
             | PromptKind::SaveAs
-            | PromptKind::NewNote => {}
+            | PromptKind::NewNote
+            | PromptKind::MoveRename { .. } => {}
         }
         let Some(vault) = self.vault.clone() else {
             self.modal = None;
@@ -196,6 +197,9 @@ impl App {
             }
             PromptKind::SaveAs => self.submit_note_name(&draft, NoteSource::Draft),
             PromptKind::NewNote => self.submit_note_name(&draft, NoteSource::New),
+            PromptKind::MoveRename { from, dest_dir } => {
+                self.submit_move_rename(from, dest_dir, &draft);
+            }
             PromptKind::VaultPath { .. }
             | PromptKind::AiProvider
             | PromptKind::AiKey { .. }
@@ -305,7 +309,11 @@ impl App {
             | ConfirmKind::DiskConflict { .. }
             | ConfirmKind::AiReview
             | ConfirmKind::SaveFailed { .. }
-            | ConfirmKind::MakeVault { .. } => {}
+            | ConfirmKind::MakeVault { .. }
+            | ConfirmKind::MoveReady { .. }
+            | ConfirmKind::MoveReview { .. }
+            | ConfirmKind::MoveCollision { .. }
+            | ConfirmKind::MoveBlocked { .. } => {}
             ConfirmKind::AiSend => {
                 self.modal = None;
                 self.start_pending_ai();

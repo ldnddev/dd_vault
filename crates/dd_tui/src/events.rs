@@ -117,13 +117,17 @@ impl ViewTick {
             Some(Modal::Prompt { draft, .. }) => (0, draft.len(), 0, 4),
             Some(Modal::Confirm { kind, message }) => (confirm_tag(kind), message.len(), 0, 5),
             Some(Modal::Notice { message, .. }) => (0, message.len(), 0, 6),
+            Some(Modal::MoveTo {
+                selected, query, ..
+            }) => (*selected, query.len(), 0, 7),
             None => (0, 0, 0, 0),
         };
         let modal_cursor = match &app.modal {
             Some(
                 Modal::Prompt { cursor, .. }
                 | Modal::Finder { cursor, .. }
-                | Modal::Palette { cursor, .. },
+                | Modal::Palette { cursor, .. }
+                | Modal::MoveTo { cursor, .. },
             ) => *cursor,
             _ => 0,
         };
@@ -396,6 +400,8 @@ fn handle_modal(app: &mut App, evt: Event) -> Result<()> {
         handle_finder_key(app, k);
     } else if matches!(app.modal, Some(Modal::Palette { .. })) {
         handle_palette_key(app, k);
+    } else if matches!(app.modal, Some(Modal::MoveTo { .. })) {
+        handle_move_key(app, k);
     } else if matches!(app.modal, Some(Modal::Notice { .. }))
         && matches!(k.code, KeyCode::Esc | KeyCode::Enter)
     {
@@ -546,6 +552,32 @@ fn confirm_tag(kind: &ConfirmKind) -> usize {
         ConfirmKind::SaveFailed { .. } => 10,
         ConfirmKind::MakeVault { .. } => 11,
         ConfirmKind::PlaceNote { .. } => 12,
+        ConfirmKind::MoveReady { .. } => 13,
+        ConfirmKind::MoveReview { .. } => 14,
+        ConfirmKind::MoveCollision { .. } => 15,
+        ConfirmKind::MoveBlocked { .. } => 16,
+    }
+}
+
+fn handle_move_key(app: &mut App, k: KeyEvent) {
+    match k.code {
+        KeyCode::Esc => app.modal = None,
+        KeyCode::Enter => app.accept_move_dest(),
+        KeyCode::Down => app.move_picker(1),
+        KeyCode::Up => app.move_picker(-1),
+        _ => {
+            if let Some(Modal::MoveTo {
+                query,
+                cursor,
+                selected,
+                ..
+            }) = &mut app.modal
+            {
+                if apply_line(query, cursor, k, false) {
+                    *selected = 0;
+                }
+            }
+        }
     }
 }
 
@@ -617,6 +649,29 @@ fn handle_confirm_key(app: &mut App, k: KeyEvent) {
         ConfirmKind::PlaceNote { .. } => match k.code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_action(),
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.cancel_pending_place(),
+            _ => {}
+        },
+        ConfirmKind::MoveReady { .. } => match k.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.apply_planned_move(),
+            KeyCode::Char('r') | KeyCode::Char('R') => app.show_move_review(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
+            _ => {}
+        },
+        ConfirmKind::MoveReview { .. } => match k.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => app.apply_planned_move(),
+            KeyCode::Esc => app.show_move_summary(),
+            KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
+            _ => {}
+        },
+        ConfirmKind::MoveCollision { .. } => match k.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => app.begin_move_rename(),
+            KeyCode::Char('f') | KeyCode::Char('F') => app.reopen_move_picker(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
+            _ => {}
+        },
+        ConfirmKind::MoveBlocked { .. } => match k.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => app.retry_blocked_move(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
             _ => {}
         },
         _ => match k.code {
@@ -718,6 +773,16 @@ impl App {
             Some(Modal::Palette { query, cursor, .. }) if !text.is_empty() => {
                 line_insert_str(query, cursor, &text);
                 ModalPaste::Palette
+            }
+            Some(Modal::MoveTo {
+                query,
+                cursor,
+                selected,
+                ..
+            }) if !text.is_empty() => {
+                line_insert_str(query, cursor, &text);
+                *selected = 0;
+                ModalPaste::Ignore
             }
             Some(_) => ModalPaste::Ignore,
             None => return,
@@ -1014,6 +1079,7 @@ fn handle_tree_key(app: &mut App, k: KeyEvent) {
         KeyCode::Char('a') => app.begin_new_entry(),
         KeyCode::Char('r') => app.begin_rename(),
         KeyCode::Char('d') => app.begin_delete(),
+        KeyCode::Char('m') => app.begin_move(),
         _ => {}
     }
 }
@@ -1068,6 +1134,20 @@ fn handle_mouse(app: &mut App, m: MouseEvent) -> Result<()> {
             let visible = app.tree_inner.height as usize;
             let max = app.tree.visible().len().saturating_sub(visible.max(1));
             app.tree.scroll = (app.tree.scroll + 3).min(max);
+        }
+        MouseEventKind::Down(MouseButton::Right) if contains(app.tree_area, m.column, m.row) => {
+            app.pane = Pane::Tree;
+            if contains(app.tree_inner, m.column, m.row) {
+                let idx = app.tree.scroll + (m.row.saturating_sub(app.tree_inner.y)) as usize;
+                let rows = app.tree.visible();
+                if let Some(row) = rows.get(idx) {
+                    app.tree.selected = idx;
+                    app.last_click = None;
+                    if !row.root && row.kind != dd_vault_core::NodeKind::Dir {
+                        app.begin_move();
+                    }
+                }
+            }
         }
         MouseEventKind::Down(MouseButton::Left) if contains(app.tree_area, m.column, m.row) => {
             app.pane = Pane::Tree;
@@ -1661,6 +1741,18 @@ fn text_click(line: crate::app::TextLine, text: &str, col: u16, row: u16) -> Opt
 }
 
 fn place_modal_click(app: &mut App, col: u16, row: u16) {
+    if matches!(app.modal, Some(Modal::MoveTo { .. })) {
+        if let Some((_, index)) = app
+            .move_rows
+            .iter()
+            .find(|(rect, _)| contains(*rect, col, row))
+        {
+            if let Some(Modal::MoveTo { selected, .. }) = &mut app.modal {
+                *selected = *index;
+            }
+            return;
+        }
+    }
     match &mut app.modal {
         Some(Modal::Prompt { draft, cursor, .. }) => {
             if let Some(at) = text_click(app.modal_line, draft, col, row) {
@@ -1673,6 +1765,11 @@ fn place_modal_click(app: &mut App, col: u16, row: u16) {
             }
         }
         Some(Modal::Palette { query, cursor, .. }) => {
+            if let Some(at) = text_click(app.modal_line, query, col, row) {
+                *cursor = at;
+            }
+        }
+        Some(Modal::MoveTo { query, cursor, .. }) => {
             if let Some(at) = text_click(app.modal_line, query, col, row) {
                 *cursor = at;
             }

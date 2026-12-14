@@ -11,6 +11,7 @@ use crate::tree::{middle_ellipsis, tree_title_text, VisibleRow};
 use dd_vault_core::{focused_tree_cols, NodeKind};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.move_rows.clear();
     app.modal_line = TextLine::default();
     app.cmd_line = TextLine::default();
     app.ai_line = TextLine::default();
@@ -48,6 +49,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_confirm(frame, app);
     } else if matches!(app.modal, Some(Modal::Finder { .. })) {
         render_finder(frame, app);
+    } else if matches!(app.modal, Some(Modal::MoveTo { .. })) {
+        render_move(frame, app);
     } else if matches!(app.modal, Some(Modal::Notice { .. })) {
         render_notice(frame, app);
     } else if matches!(app.modal, Some(Modal::Palette { .. })) {
@@ -1107,6 +1110,124 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 }
 
+fn render_move(frame: &mut Frame, app: &mut App) {
+    let Some((from, query, cursor, selected, folders)) = (match &app.modal {
+        Some(Modal::MoveTo {
+            from,
+            query,
+            cursor,
+            selected,
+            folders,
+        }) => Some((
+            from.clone(),
+            query.clone(),
+            *cursor,
+            *selected,
+            folders.clone(),
+        )),
+        _ => None,
+    }) else {
+        return;
+    };
+    let hits = dd_vault_core::filter_folders(&folders, &query);
+    let file_name = from
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| from.display().to_string());
+    let to = hits
+        .get(selected)
+        .map(|dest| {
+            let folder = dd_vault_core::folder_label(dest);
+            if folder == "/" {
+                file_name.clone()
+            } else {
+                format!("{folder}{file_name}")
+            }
+        })
+        .unwrap_or_else(|| "choose a folder".to_string());
+    let count = list_count(selected, hits.len());
+    let area = centered_rect(80, 70, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title(format!(" Move {file_name}  {count} "))
+        .borders(Borders::ALL)
+        .border_style(app.theme.active_border)
+        .title_style(
+            Style::default()
+                .fg(app.theme.modal_header)
+                .add_modifier(Modifier::BOLD),
+        )
+        .style(
+            Style::default()
+                .bg(app.theme.modal_background)
+                .fg(app.theme.modal_text),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+    app.modal_line = TextLine {
+        area: chunks[0],
+        prefix: 6,
+    };
+    frame.render_widget(
+        Paragraph::new(caret_line("Find  ", &query, cursor, false)).style(
+            Style::default()
+                .fg(app.theme.input_text_focus)
+                .bg(app.theme.modal_background),
+        ),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(format!("To    {to}")))
+            .style(Style::default().fg(app.theme.text_secondary)),
+        chunks[1],
+    );
+    let lines: Vec<Line> = if hits.is_empty() {
+        vec![Line::from(Span::styled(
+            "No matching folders",
+            Style::default().fg(app.theme.text_secondary),
+        ))]
+    } else {
+        let span = visible_span(hits.len(), selected, chunks[2].height as usize);
+        hits[span.clone()]
+            .iter()
+            .enumerate()
+            .map(|(offset, dest)| {
+                let index = span.start + offset;
+                let mark = if index == selected { "› " } else { "  " };
+                let label = format!("{mark}{}", dd_vault_core::folder_label(dest));
+                let style = if index == selected {
+                    Style::default()
+                        .fg(app.theme.text_active_focus)
+                        .bg(app.theme.selected_background)
+                } else {
+                    Style::default().fg(app.theme.modal_text)
+                };
+                if chunks[2].height > 0 {
+                    app.move_rows.push((
+                        Rect {
+                            x: chunks[2].x,
+                            y: chunks[2].y + offset as u16,
+                            width: chunks[2].width,
+                            height: 1,
+                        },
+                        index,
+                    ));
+                }
+                Line::from(Span::styled(label, style))
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
+}
+
 fn cached_preview_text(
     app: &mut App,
     pal: dd_render::PreviewPalette,
@@ -1928,6 +2049,7 @@ fn render_prompt(frame: &mut Frame, app: &mut App) {
         PromptKind::VaultPath { create: false } => " Open a vault ".to_string(),
         PromptKind::SaveAs => " Save as notes/ ".to_string(),
         PromptKind::NewNote => " New note in notes/ ".to_string(),
+        PromptKind::MoveRename { .. } => " New file name ".to_string(),
     };
     let area = centered_rect(70, 30, frame.area());
     frame.render_widget(Clear, area);
@@ -2059,6 +2181,22 @@ fn confirm_hint(app: &App) -> &'static str {
             kind: crate::app::ConfirmKind::SaveFailed { .. },
             ..
         }) => "r retry    s save a copy    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::MoveReady { .. },
+            ..
+        }) => "y move and update    r review    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::MoveReview { .. },
+            ..
+        }) => "y move and update    Esc back    n cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::MoveCollision { .. },
+            ..
+        }) => "r rename and move    f another folder    Esc cancel",
+        Some(Modal::Confirm {
+            kind: crate::app::ConfirmKind::MoveBlocked { .. },
+            ..
+        }) => "r retry    Esc cancel",
         _ => "y confirm    n / Esc cancel",
     }
 }
@@ -2165,6 +2303,10 @@ fn confirm_kind_anchor(modal: &Option<Modal>) -> usize {
             crate::app::ConfirmKind::SaveFailed { .. } => 10,
             crate::app::ConfirmKind::MakeVault { .. } => 11,
             crate::app::ConfirmKind::PlaceNote { .. } => 12,
+            crate::app::ConfirmKind::MoveReady { .. } => 13,
+            crate::app::ConfirmKind::MoveReview { .. } => 14,
+            crate::app::ConfirmKind::MoveCollision { .. } => 15,
+            crate::app::ConfirmKind::MoveBlocked { .. } => 16,
         },
         _ => 0,
     }

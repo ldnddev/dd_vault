@@ -136,6 +136,16 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "",
     },
     PaletteItem {
+        id: "move",
+        label: "Move to…",
+        keys: "m",
+    },
+    PaletteItem {
+        id: "undo-move",
+        label: "Undo move",
+        keys: "",
+    },
+    PaletteItem {
         id: "new",
         label: "New file in tree",
         keys: "a",
@@ -257,6 +267,8 @@ impl App {
             "explore" => self.toggle_explore(),
             "collapse" => self.collapse_tree(),
             "reveal" => self.reveal_current_note(),
+            "move" => self.begin_move(),
+            "undo-move" => self.undo_last_move(),
             "new" => self.begin_new_entry(),
             "git-status" => self.handle_git(GitOp::Status),
             "git-commit" => self.handle_git(GitOp::Commit),

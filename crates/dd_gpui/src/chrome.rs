@@ -209,6 +209,7 @@ pub fn footer_line(cols: u16, kind: FooterKind<'_>) -> String {
                 "a: New",
                 "h/l: Folder",
                 "/: Filter",
+                "m: Move",
             ],
             &[quit],
         ),
@@ -356,6 +357,7 @@ pub fn help_lines() -> Vec<String> {
             ("a", "New file in the selected folder, or beside a file"),
             ("r", "Rename the selected path"),
             ("d", "Delete the selected path (confirm)"),
+            ("m", "Move the selected file"),
             ("Esc", "Leave the tree"),
         ],
     );
