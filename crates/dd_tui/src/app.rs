@@ -79,6 +79,7 @@ pub enum Leader {
     SpaceF,
     SpaceS,
     SpaceT,
+    SpaceB,
     SpaceN,
     SpaceA,
 }
@@ -144,6 +145,7 @@ pub enum FinderKind {
     Content,
     Tags,
     Wiki,
+    Backlinks,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1459,12 +1461,16 @@ impl App {
     }
 
     pub fn finder_hits(&mut self, kind: FinderKind, query: &str) -> Vec<FileHit> {
+        if kind == FinderKind::Backlinks {
+            return self.backlink_hits(query);
+        }
         let indexing = self.index_rx.is_some();
         let found = self.index.as_ref().map(|idx| match kind {
             FinderKind::Files => idx.search_files(query),
             FinderKind::Content => idx.search_content(query),
             FinderKind::Tags => idx.search_tags(query),
             FinderKind::Wiki => idx.search_wiki(query),
+            FinderKind::Backlinks => Ok(Vec::new()),
         });
         let (label, hits) = match found {
             None => (finder_empty_label(false, indexing, false), Vec::new()),
@@ -1473,6 +1479,35 @@ impl App {
         };
         self.finder_empty = label;
         hits
+    }
+
+    fn backlink_hits(&mut self, query: &str) -> Vec<FileHit> {
+        let Some(rel) = self.editor.rel.clone() else {
+            self.finder_empty = "Open a note to see backlinks";
+            return Vec::new();
+        };
+        let Some(idx) = self.index.as_ref() else {
+            self.finder_empty = finder_empty_label(false, self.index_rx.is_some(), false);
+            return Vec::new();
+        };
+        match idx.backlink_hits(&rel, query) {
+            Ok(hits) if hits.is_empty() && query.trim().is_empty() => {
+                self.finder_empty = "No backlinks";
+                hits
+            }
+            Ok(hits) if hits.is_empty() => {
+                self.finder_empty = "No matches";
+                hits
+            }
+            Ok(hits) => {
+                self.finder_empty = "No matches";
+                hits
+            }
+            Err(_) => {
+                self.finder_empty = finder_empty_label(true, false, true);
+                Vec::new()
+            }
+        }
     }
 
     pub fn refresh_finder(&mut self) {
@@ -1900,6 +1935,7 @@ fn leader_footer(leader: Leader) -> (&'static [&'static str], &'static str) {
         Leader::SpaceF => (&["Space f…", "f: file finder"], "Esc: cancel"),
         Leader::SpaceS => (&["Space s…", "g: search notes"], "Esc: cancel"),
         Leader::SpaceT => (&["Space t…", "g: tag search"], "Esc: cancel"),
+        Leader::SpaceB => (&["Space b…", "l: backlinks"], "Esc: cancel"),
         Leader::SpaceN => (&["Space n…", "d: today's note"], "Esc: cancel"),
         Leader::SpaceA => (&["Space a…", "i: AI card"], "Esc: cancel"),
     }

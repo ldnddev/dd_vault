@@ -879,6 +879,8 @@ fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
             (Leader::SpaceS, KeyCode::Char('g')) => app.open_finder(FinderKind::Content),
             (Leader::Space, KeyCode::Char('t')) => app.leader = Leader::SpaceT,
             (Leader::SpaceT, KeyCode::Char('g')) => app.open_finder(FinderKind::Tags),
+            (Leader::Space, KeyCode::Char('b')) => app.leader = Leader::SpaceB,
+            (Leader::SpaceB, KeyCode::Char('l')) => app.open_finder(FinderKind::Backlinks),
             (Leader::Space, KeyCode::Char('n')) => app.leader = Leader::SpaceN,
             (Leader::SpaceN, KeyCode::Char('d')) => app.open_daily(),
             (Leader::Space, KeyCode::Char(' ')) => app.open_palette(),
@@ -890,6 +892,7 @@ fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
             (Leader::Space, KeyCode::Esc)
             | (Leader::SpaceV, KeyCode::Esc)
             | (Leader::SpaceN, KeyCode::Esc)
+            | (Leader::SpaceB, KeyCode::Esc)
             | (Leader::SpaceA, KeyCode::Esc) => {
                 app.leader = Leader::None;
             }

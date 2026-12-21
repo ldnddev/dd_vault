@@ -46,6 +46,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "<Space>tg",
     },
     PaletteItem {
+        id: "backlinks",
+        label: "Backlinks",
+        keys: "<Space>bl",
+    },
+    PaletteItem {
         id: "vault",
         label: "Vault picker",
         keys: "<Space>vv",
@@ -249,6 +254,7 @@ impl App {
             "files" => self.open_finder(crate::app::FinderKind::Files),
             "content" => self.open_finder(crate::app::FinderKind::Content),
             "tags" => self.open_finder(crate::app::FinderKind::Tags),
+            "backlinks" => self.open_finder(crate::app::FinderKind::Backlinks),
             "vault" => self.open_picker(),
             "daily" => self.open_daily(),
             "jump-back" => self.jump_back(),

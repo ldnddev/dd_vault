@@ -262,6 +262,7 @@ enum FinderKind {
     Content,
     Tags,
     Wiki,
+    Backlinks,
 }
 
 enum Overlay {
@@ -3916,6 +3917,7 @@ impl Shell {
             Chord::Files => self.open_finder(FinderKind::Files),
             Chord::Content => self.open_finder(FinderKind::Content),
             Chord::Tags => self.open_finder(FinderKind::Tags),
+            Chord::Backlinks => self.open_finder(FinderKind::Backlinks),
             Chord::Daily => self.open_daily(),
             Chord::Palette => self.open_palette(),
             Chord::Preview => self.toggle_preview(),
@@ -4395,6 +4397,7 @@ impl Shell {
             PaletteAction::Files => self.open_finder(FinderKind::Files),
             PaletteAction::Content => self.open_finder(FinderKind::Content),
             PaletteAction::Tags => self.open_finder(FinderKind::Tags),
+            PaletteAction::Backlinks => self.open_finder(FinderKind::Backlinks),
             PaletteAction::Vault => self.open_vault_picker(),
             PaletteAction::Daily => self.open_daily(),
             PaletteAction::JumpBack => self.jump_back(),
@@ -4453,6 +4456,14 @@ impl Shell {
             .open
             .as_ref()
             .is_some_and(|open| open.index_rx.is_some());
+        let note_rel = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editor.rel.clone());
+        if kind == FinderKind::Backlinks && note_rel.is_none() {
+            self.finder_empty = "Open a note to see backlinks";
+            return Vec::new();
+        }
         let found =
             self.open
                 .as_ref()
@@ -4462,6 +4473,10 @@ impl Shell {
                     FinderKind::Content => index.search_content(query),
                     FinderKind::Tags => index.search_tags(query),
                     FinderKind::Wiki => index.search_wiki(query),
+                    FinderKind::Backlinks => match note_rel.clone() {
+                        Some(rel) => index.backlink_hits(&rel, query),
+                        None => Ok(Vec::new()),
+                    },
                 });
         let (label, hits) = match found {
             None => (finder_empty_label(false, indexing, false), Vec::new()),
@@ -5417,6 +5432,7 @@ impl Shell {
                     FinderKind::Content => "Search",
                     FinderKind::Tags => "Tags",
                     FinderKind::Wiki => "Wiki",
+                    FinderKind::Backlinks => "Backlinks",
                 };
                 let count = list_count(*selected, hits.len());
                 let lines = if hits.is_empty() {
@@ -9784,6 +9800,7 @@ fn leader_footer(leader: Leader) -> Option<(&'static [&'static str], &'static st
         Leader::Files => (&["Space f…", "f: file finder"], "Esc: cancel"),
         Leader::Search => (&["Space s…", "g: search notes"], "Esc: cancel"),
         Leader::Tags => (&["Space t…", "g: tag search"], "Esc: cancel"),
+        Leader::Backlinks => (&["Space b…", "l: backlinks"], "Esc: cancel"),
         Leader::Daily => (&["Space n…", "d: today's note"], "Esc: cancel"),
         Leader::Ai => (&["Space a…", "i: AI card"], "Esc: cancel"),
     })

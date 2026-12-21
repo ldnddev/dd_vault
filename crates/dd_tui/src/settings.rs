@@ -25,6 +25,7 @@ pub enum PrefId {
     Files,
     Content,
     Tags,
+    Backlinks,
     Picker,
     Daily,
     Palette,
@@ -135,6 +136,7 @@ pub fn value(app: &App, id: PrefId) -> String {
         | PrefId::Files
         | PrefId::Content
         | PrefId::Tags
+        | PrefId::Backlinks
         | PrefId::Picker
         | PrefId::Daily
         | PrefId::Palette
@@ -202,6 +204,7 @@ fn run(app: &mut App, id: PrefId) {
         PrefId::Files => app.open_finder(FinderKind::Files),
         PrefId::Content => app.open_finder(FinderKind::Content),
         PrefId::Tags => app.open_finder(FinderKind::Tags),
+        PrefId::Backlinks => app.open_finder(FinderKind::Backlinks),
         PrefId::Picker => app.open_picker(),
         PrefId::Daily => app.open_daily(),
         PrefId::Palette => app.open_palette(),
@@ -261,6 +264,11 @@ fn keymap_items() -> Vec<Pref> {
             title: "Tag search",
             keys: "<Space>tg",
             id: PrefId::Tags,
+        },
+        Pref {
+            title: "Backlinks",
+            keys: "<Space>bl",
+            id: PrefId::Backlinks,
         },
         Pref {
             title: "Vault picker",
