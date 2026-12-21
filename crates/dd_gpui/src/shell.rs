@@ -313,6 +313,8 @@ enum Overlay {
     },
     Graph {
         board: crate::graph::GraphBoard,
+        source: dd_vault_core::NoteGraph,
+        filter: crate::graph::GraphFilter,
     },
 }
 
@@ -1817,7 +1819,7 @@ impl Shell {
             Some(Overlay::MoveTo { .. }) => Some("↑↓ choose    Enter move    Esc cancel"),
             Some(Overlay::FileMenu { .. }) => Some("Enter move    Esc cancel"),
             Some(Overlay::Graph { .. }) => {
-                Some("drag pan    wheel or +/- zoom    click a node    hjkl    Esc")
+                Some("drag pan    wheel zoom    click open    f folder    t tag    L local    Esc")
             }
             None => None,
         }
@@ -5741,23 +5743,64 @@ impl Shell {
         };
         match index.note_graph() {
             Ok(graph) => {
+                let anchor = self
+                    .open
+                    .as_ref()
+                    .and_then(|open| open.editor.rel.clone())
+                    .unwrap_or_default();
                 self.overlay = Some(Overlay::Graph {
                     board: crate::graph::GraphBoard::from_graph(&graph),
+                    source: graph,
+                    filter: crate::graph::GraphFilter {
+                        anchor,
+                        ..crate::graph::GraphFilter::default()
+                    },
                 });
             }
             Err(err) => self.status = Some(err.to_string()),
         }
     }
 
+    fn graph_apply(&mut self) {
+        let Some((source, filter, pan_x, pan_y, zoom)) = (match &self.overlay {
+            Some(Overlay::Graph {
+                source,
+                filter,
+                board,
+            }) => Some((
+                source.clone(),
+                filter.clone(),
+                board.pan_x,
+                board.pan_y,
+                board.zoom,
+            )),
+            _ => None,
+        }) else {
+            return;
+        };
+        let mut board = crate::graph::GraphBoard::from_graph(&crate::graph::apply_filter(
+            &source, &filter,
+        ));
+        board.pan_x = pan_x;
+        board.pan_y = pan_y;
+        board.zoom = zoom;
+        if let Some(Overlay::Graph {
+            board: slot, ..
+        }) = &mut self.overlay
+        {
+            *slot = board;
+        }
+    }
+
     fn graph_paint(&self) -> Option<crate::graph::GraphPaint> {
         match &self.overlay {
-            Some(Overlay::Graph { board }) => Some(board.paint()),
+            Some(Overlay::Graph { board, filter, .. }) => Some(board.paint(&filter.caption())),
             _ => None,
         }
     }
 
     fn graph_mouse_down(&mut self, event: &MouseDownEvent) -> bool {
-        let Some(Overlay::Graph { board }) = &self.overlay else {
+        let Some(Overlay::Graph { board, .. }) = &self.overlay else {
             return false;
         };
         let x = event.position.x / px(1.);
@@ -5783,7 +5826,7 @@ impl Shell {
         if dx.hypot(dy) < 3.0 {
             return true;
         }
-        if let Some(Overlay::Graph { board }) = &mut self.overlay {
+        if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
             board.pan(dx, dy);
         }
         if let Some(press) = &mut self.graph_press {
@@ -5810,7 +5853,7 @@ impl Shell {
     }
 
     fn graph_wheel(&mut self, event: &ScrollEvent) -> bool {
-        let Some(Overlay::Graph { board }) = &mut self.overlay else {
+        let Some(Overlay::Graph { board, .. }) = &mut self.overlay else {
             return false;
         };
         let dy = event.delta.pixel_delta(self.line_h).y / px(1.);
@@ -5828,7 +5871,33 @@ impl Shell {
             self.graph_press = None;
             return;
         }
-        let Some(Overlay::Graph { board }) = &mut self.overlay else {
+        if press.shift && press.key == "l" {
+            if let Some(Overlay::Graph { filter, .. }) = &mut self.overlay {
+                filter.local = !filter.local;
+            }
+            self.graph_apply();
+            return;
+        }
+        if press.key == "f" || press.key == "t" {
+            let Some(Overlay::Graph { source, filter, .. }) = &self.overlay else {
+                return;
+            };
+            let next = if press.key == "f" {
+                crate::graph::cycle_choice(&filter.folder, &crate::graph::folder_choices(source))
+            } else {
+                crate::graph::cycle_choice(&filter.tag, &crate::graph::tag_choices(source))
+            };
+            if let Some(Overlay::Graph { filter, .. }) = &mut self.overlay {
+                if press.key == "f" {
+                    filter.folder = next;
+                } else {
+                    filter.tag = next;
+                }
+            }
+            self.graph_apply();
+            return;
+        }
+        let Some(Overlay::Graph { board, .. }) = &mut self.overlay else {
             return;
         };
         match press.key {
@@ -9581,8 +9650,9 @@ fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Enti
                 .left(px(12.))
                 .text_color(rgb(theme.modal_header))
                 .child(format!(
-                    "Graph  {} notes    drag pan    wheel or +/- zoom    click open    hjkl    Esc",
-                    paint.nodes.len()
+                    "Graph  {}    {}    drag pan    wheel or +/- zoom    click open    Esc",
+                    paint.nodes.len(),
+                    paint.caption
                 )),
         );
     if paint.empty {
