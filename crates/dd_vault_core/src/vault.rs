@@ -20,6 +20,8 @@ preview = true
 wrap = true
 daily_note_path = \"notes/daily\"
 # create_default_dirs = false
+# frontmatter_tags_only = false
+# When true, inline #tags are ignored. Frontmatter tags are always kept.
 # Omitted or true: init, open, and reindex create notes/ and assets/.
 # False: leave the tree alone (used when adopting a folder that already has Markdown).
 # :daily creates daily_note_path (default notes/daily) on first use if it is missing.
@@ -40,6 +42,8 @@ daily_note_path = \"notes/daily\"
 # Set true to recreate those two folders. :daily and image paste still create
 # their own directory the first time they are used.
 create_default_dirs = false
+# frontmatter_tags_only = false
+# When true, inline #tags are ignored. Frontmatter tags are always kept.
 # Extra pre-commit secret needles (substrings), on top of ghp_ / github_pat_ / AKIA.
 # secret_patterns = []
 ";
