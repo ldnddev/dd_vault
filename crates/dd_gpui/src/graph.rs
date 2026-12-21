@@ -7,9 +7,20 @@ use dd_vault_core::{GraphEdge, GraphNode, NoteGraph};
 
 pub const NODE_RADIUS: f32 = 18.0;
 
+/// One link, already in screen pixels, from the center of one node to another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphSegment {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphPaint {
     pub nodes: Vec<(String, String, f32, f32)>,
+    /// Lines for links whose both ends are among the painted nodes.
+    pub edges: Vec<GraphSegment>,
     pub zoom: f32,
     pub empty: bool,
     pub caption: String,
@@ -216,12 +227,14 @@ impl GraphBoard {
     }
 
     pub fn paint(&self, caption: &str) -> GraphPaint {
+        let nodes: Vec<(String, String, f32, f32)> = self
+            .screen_nodes()
+            .into_iter()
+            .map(|(path, title, x, y)| (path.to_string(), title.to_string(), x, y))
+            .collect();
         GraphPaint {
-            nodes: self
-                .screen_nodes()
-                .into_iter()
-                .map(|(path, title, x, y)| (path.to_string(), title.to_string(), x, y))
-                .collect(),
+            edges: screen_edges(&self.edges, &nodes),
+            nodes,
             zoom: self.zoom,
             empty: self.nodes.is_empty(),
             caption: caption.to_string(),
@@ -237,6 +250,21 @@ impl GraphBoard {
             })
             .collect()
     }
+}
+
+fn screen_edges(edges: &[GraphEdge], nodes: &[(String, String, f32, f32)]) -> Vec<GraphSegment> {
+    let mut at = std::collections::HashMap::new();
+    for (path, _, x, y) in nodes {
+        at.insert(path.as_str(), (*x, *y));
+    }
+    edges
+        .iter()
+        .filter_map(|edge| {
+            let (x1, y1) = *at.get(edge.src.as_str())?;
+            let (x2, y2) = *at.get(edge.dst.as_str())?;
+            Some(GraphSegment { x1, y1, x2, y2 })
+        })
+        .collect()
 }
 
 fn place_node(node: &GraphNode, index: usize, count: usize, radius: f32) -> PlacedNode {
@@ -392,5 +420,56 @@ mod tests {
         );
         assert_eq!(cycle_choice("notes", &folder_choices(&graph)), "projects");
         assert_eq!(cycle_choice("projects", &folder_choices(&graph)), "");
+    }
+
+    fn segment_matches(segment: &GraphSegment, a: (f32, f32), b: (f32, f32)) -> bool {
+        let forward = (segment.x1, segment.y1) == a && (segment.x2, segment.y2) == b;
+        let backward = (segment.x1, segment.y1) == b && (segment.x2, segment.y2) == a;
+        forward || backward
+    }
+
+    #[test]
+    fn edge_lines_follow_node_centers_and_hide_when_an_end_is_gone() {
+        let graph = linked();
+        let mut board = GraphBoard::from_graph(&graph);
+        let paint = board.paint("");
+        assert_eq!(paint.edges.len(), 1);
+        let centers: std::collections::HashMap<_, _> = paint
+            .nodes
+            .iter()
+            .map(|(path, _, x, y)| (path.as_str(), (*x, *y)))
+            .collect();
+        assert!(segment_matches(
+            &paint.edges[0],
+            centers["notes/a.md"],
+            centers["projects/b.md"],
+        ));
+        board.pan(30.0, -12.0);
+        board.zoom_at(2.0, centers["notes/a.md"].0, centers["notes/a.md"].1);
+        let moved = board.paint("");
+        let moved_centers: std::collections::HashMap<_, _> = moved
+            .nodes
+            .iter()
+            .map(|(path, _, x, y)| (path.as_str(), (*x, *y)))
+            .collect();
+        assert!(segment_matches(
+            &moved.edges[0],
+            moved_centers["notes/a.md"],
+            moved_centers["projects/b.md"],
+        ));
+        let only_alpha = apply_filter(
+            &graph,
+            &GraphFilter {
+                tag: "alpha".into(),
+                ..GraphFilter::default()
+            },
+        );
+        let hidden = GraphBoard::from_graph(&only_alpha).paint("");
+        assert!(hidden.edges.is_empty(), "{:?}", hidden.edges);
+        assert!(hidden.nodes.iter().all(|node| node.0 != "projects/b.md"));
+        let empty = GraphBoard::from_graph(&sample(0)).paint("");
+        assert!(empty.empty);
+        assert!(empty.nodes.is_empty());
+        assert!(empty.edges.is_empty());
     }
 }

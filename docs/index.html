@@ -223,7 +223,7 @@ dd_vault --reindex ~/Notes</pre>
     <p><kbd>g</kbd> <kbd>f</kbd> or <kbd>Enter</kbd> follows <code>[[wikilinks]]</code> and local markdown links. An exact path wins, then a path relative to the note, then a unique file name, title, heading, or alias. A partial path such as <code>[[dd-launcher/README]]</code> matches on whole folder names when only one note fits. Several matches open a chooser. Code spans are not links. A missing note asks to be created.</p>
     <p><kbd>Space</kbd> <kbd>b</kbd> <kbd>l</kbd> lists notes that link here, with the source line. Embeds count. An ambiguous name is not a backlink of every candidate. <kbd>Space</kbd> <kbd>b</kbd> <kbd>m</kbd> is the tree of outgoing links and backlinks.</p>
     <p>Inline tags need a letter (<code>#3d</code> stays, <code>#211</code> does not) and are skipped inside code. Frontmatter tags are always kept. <code>frontmatter_tags_only = true</code> in the vault config ignores inline tags.</p>
-    <p>The desktop window's <kbd>Space</kbd> <kbd>g</kbd> draws every note. Drag pans, the wheel zooms, a click opens the note. <kbd>f</kbd> cycles folders, <kbd>t</kbd> cycles tags, and Shift+L keeps the open note and its neighbors. <code>dd_vault --check &lt;vault&gt;</code> lists unresolved links, ambiguous names, and notes with no incoming link, without creating folders.</p>
+    <p>The desktop window's <kbd>Space</kbd> <kbd>g</kbd> draws every note and a line for each link between two notes. Drag pans, the wheel zooms, and the lines move with the nodes. A click opens the note. <kbd>f</kbd> cycles folders, <kbd>t</kbd> cycles tags, and Shift+L keeps the open note and its neighbors. A line is drawn only when both notes are still visible. <code>dd_vault --check &lt;vault&gt;</code> lists unresolved links, ambiguous names, and notes with no incoming link, without creating folders.</p>
     <h3>Mimir</h3>
     <p><code>dd_vault open</code> on a Mimir clone adds only the gitignored <code>.dd_vault-&lt;name&gt;/</code> folder. <kbd>:daily</kbd> creates <code>notes/daily</code> the first time it is used, and an image paste creates <code>assets/</code> the first time it is used. Link by full path, unique title, or a unique suffix such as <code>[[dd-airraid/README]]</code>. The <code>[[YYYY]]</code> placeholders in the GUI specs are ordinary text, so link health still reports them. Set <code>frontmatter_tags_only = true</code> and reindex to keep only the frontmatter tags.</p>
     <figure>
@@ -272,7 +272,7 @@ dd_vault --reindex ~/Notes</pre>
         <tr><td><kbd>g</kbd> <kbd>f</kbd> / <kbd>Enter</kbd></td><td>Follow wikilink / markdown link</td></tr>
         <tr><td><kbd>Space</kbd> <kbd>b</kbd> <kbd>l</kbd></td><td>Backlinks for this note</td></tr>
         <tr><td><kbd>Space</kbd> <kbd>b</kbd> <kbd>m</kbd></td><td>Link map: outgoing links and backlinks</td></tr>
-        <tr><td><kbd>Space</kbd> <kbd>g</kbd></td><td>Desktop graph: pan, zoom, click to open</td></tr>
+        <tr><td><kbd>Space</kbd> <kbd>g</kbd></td><td>Desktop graph: nodes, link lines, pan, zoom, click to open</td></tr>
         <tr><td><kbd>Ctrl+O</kbd> / <kbd>Ctrl+I</kbd></td><td>Jump list back / forward</td></tr>
         <tr><td><kbd>Space</kbd> <kbd>Space</kbd></td><td>Command palette</td></tr>
         <tr><td><kbd>Space</kbd> <kbd>v</kbd> <kbd>v</kbd></td><td>Vault picker</td></tr>

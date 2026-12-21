@@ -39,7 +39,7 @@ Preview renders GitHub-flavored markdown in the process: headings, task lists, a
 
 `<Space>tg` searches tags. An inline tag is indexed when its name contains a letter, so `#3d` stays and `#211` does not. Tags inside code are skipped. Frontmatter `tags` are always indexed, including a numeric value such as `123`. Set `frontmatter_tags_only = true` in the vault `config.toml` to ignore inline tags. The default is false.
 
-In the desktop window, `<Space>g` draws every note. Drag or `hjkl` pans. The wheel or `+`/`-` zooms. A click that is not a drag opens that note. `f` cycles folders, `t` cycles tags, and Shift+L keeps the open note and the notes one link away. The filters combine. Tags are not drawn as extra hub nodes. Link health (`dd_vault --check`, or the Link health command) lists unresolved links, ambiguous names, and notes with no incoming link. A link to an existing file, such as a PNG, is not unresolved.
+In the desktop window, `<Space>g` draws every note and a line for each link between two notes. Drag or `hjkl` pans. The wheel or `+`/`-` zooms. The lines move with the nodes. A click that is not a drag opens that note. `f` cycles folders, `t` cycles tags, and Shift+L keeps the open note and the notes one link away. The filters combine, and a line is drawn only when both of its notes are still on screen. Tags are not drawn as extra hub nodes. Link health (`dd_vault --check`, or the Link health command) lists unresolved links, ambiguous names, and notes with no incoming link. A link to an existing file, such as a PNG, is not unresolved.
 
 ## Using dd_vault with Mimir
 
