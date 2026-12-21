@@ -1,5 +1,6 @@
 //! SQLite derived cache + FTS5.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -98,6 +99,59 @@ pub struct Backlink {
     pub shown: String,
 }
 
+/// Unresolved links, ambiguous short names, and notes with no incoming link.
+///
+/// A link to an existing non-note file (an image, a PDF, and so on) is not
+/// unresolved. Placeholder text such as `url` or `…` is unresolved, because
+/// no file has that name. Ambiguous links are decided again here: the table
+/// stores them the same way as missing links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHealth {
+    pub unresolved: Vec<HealthItem>,
+    pub ambiguous: Vec<HealthItem>,
+    pub orphans: Vec<HealthItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthItem {
+    pub path: String,
+    pub line: i32,
+    pub shown: String,
+    pub detail: String,
+}
+
+impl LinkHealth {
+    pub fn is_clean(&self) -> bool {
+        self.unresolved.is_empty() && self.ambiguous.is_empty() && self.orphans.is_empty()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "unresolved: {}\nambiguous: {}\norphans: {}\n",
+            self.unresolved.len(),
+            self.ambiguous.len(),
+            self.orphans.len()
+        ));
+        for item in &self.unresolved {
+            out.push_str(&format!(
+                "unresolved\t{}\t{}\t{}\n",
+                item.path, item.line, item.shown
+            ));
+        }
+        for item in &self.ambiguous {
+            out.push_str(&format!(
+                "ambiguous\t{}\t{}\t{}\t{}\n",
+                item.path, item.line, item.shown, item.detail
+            ));
+        }
+        for item in &self.orphans {
+            out.push_str(&format!("orphan\t{}\n", item.path));
+        }
+        out
+    }
+}
+
 impl Backlink {
     /// One column of the backlinks list: line and link kind.
     pub fn detail(&self) -> String {
@@ -152,6 +206,20 @@ impl Index {
             )?;
         }
         Ok(Self { conn, path })
+    }
+
+    fn open_memory() -> Result<Self, Error> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(Self {
+            conn,
+            path: PathBuf::from(":memory:"),
+        })
     }
 
     pub fn rebuild(vault: &Vault) -> Result<ReindexReport, Error> {
@@ -632,6 +700,94 @@ impl Index {
         }
         self.search_files(query)
     }
+}
+
+/// Read `root` and report link health. Does not create directories or files.
+pub fn link_health(root: &Path) -> Result<LinkHealth, Error> {
+    if !root.is_dir() {
+        return Err(Error::NotDirectory(root.to_path_buf()));
+    }
+    let idx = Index::open_memory()?;
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+    let present: HashSet<String> = files.iter().map(|file| rel_posix(&file.rel)).collect();
+    idx.publish_rebuild(&files, true)?;
+    let mut stmt = idx.conn.prepare(
+        "SELECT f.path, l.dst_raw, COALESCE(l.src_line, 0), l.kind
+         FROM links l
+         JOIN files f ON f.id = l.src_note_id
+         ORDER BY f.path, COALESCE(l.src_line, 0), l.id",
+    )?;
+    let rows: Vec<(String, String, i32, String)> = stmt
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut unresolved = Vec::new();
+    let mut ambiguous = Vec::new();
+    for (src, raw, line, _kind) in rows {
+        match idx.resolve_link(&raw, Some(Path::new(&src)))? {
+            ResolvedLink::Exact(_) => {}
+            ResolvedLink::Ambiguous(hits) => {
+                let names: Vec<_> = hits.into_iter().map(|hit| hit.path).collect();
+                ambiguous.push(HealthItem {
+                    path: src,
+                    line,
+                    shown: raw,
+                    detail: names.join(", "),
+                });
+            }
+            ResolvedLink::Missing => {
+                if link_names_existing_file(&present, &raw, Path::new(&src)) {
+                    continue;
+                }
+                unresolved.push(HealthItem {
+                    path: src,
+                    line,
+                    shown: raw,
+                    detail: String::new(),
+                });
+            }
+        }
+    }
+    let mut orphans_stmt = idx.conn.prepare(
+        "SELECT f.path, n.title FROM notes n
+         JOIN files f ON f.id = n.file_id
+         WHERE NOT EXISTS (
+             SELECT 1 FROM links l WHERE l.dst_note_id = n.file_id
+         )
+         ORDER BY f.path",
+    )?;
+    let orphans = orphans_stmt
+        .query_map([], |row| {
+            Ok(HealthItem {
+                path: row.get(0)?,
+                line: 0,
+                shown: row.get(1)?,
+                detail: "no incoming links".into(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LinkHealth {
+        unresolved,
+        ambiguous,
+        orphans,
+    })
+}
+
+fn rel_posix(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn link_names_existing_file(present: &HashSet<String>, raw: &str, from: &Path) -> bool {
+    let dst = link_target(raw);
+    exact_candidates(dst, Some(from))
+        .into_iter()
+        .any(|path| present.contains(&path))
 }
 
 fn migrate_links_line(conn: &Connection) -> Result<(), Error> {
@@ -1375,5 +1531,58 @@ mod tests {
             })
             .expect("version");
         assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn link_health_skips_real_files_and_does_not_write() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        fs::create_dir_all(root.join("assets")).expect("assets");
+        fs::create_dir_all(root.join("a")).expect("a");
+        fs::create_dir_all(root.join("b")).expect("b");
+        fs::write(root.join("assets/pic.png"), b"png").expect("png");
+        fs::write(
+            root.join("notes/kept.md"),
+            "See [pic](../assets/pic.png) and [x](url) and [[YYYY]].\n",
+        )
+        .expect("kept");
+        fs::write(root.join("notes/orphan.md"), "# Alone\n").expect("orphan");
+        fs::write(root.join("a/Plan.md"), "# Plan\n").expect("a");
+        fs::write(root.join("b/Plan.md"), "# Plan\n").expect("b");
+        fs::write(root.join("notes/from.md"), "[[Plan]]\n").expect("from");
+        let before = dir_names(&root);
+        let report = link_health(&root).expect("health");
+        assert_eq!(before, dir_names(&root));
+        assert!(report.unresolved.iter().any(|item| item.shown == "url"));
+        assert!(report.unresolved.iter().any(|item| item.shown == "YYYY"));
+        assert!(!report
+            .unresolved
+            .iter()
+            .any(|item| item.shown.contains("pic.png")));
+        assert!(report
+            .orphans
+            .iter()
+            .any(|item| item.path == "notes/orphan.md"));
+        assert!(report.ambiguous.iter().any(|item| item.shown == "Plan"));
+        assert!(!report.is_clean());
+    }
+
+    fn dir_names(root: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        fn walk(dir: &Path, root: &Path, names: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).expect("read") {
+                let entry = entry.expect("entry");
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                names.push(rel.display().to_string());
+                if path.is_dir() {
+                    walk(&path, root, names);
+                }
+            }
+        }
+        walk(root, root, &mut names);
+        names.sort();
+        names
     }
 }
