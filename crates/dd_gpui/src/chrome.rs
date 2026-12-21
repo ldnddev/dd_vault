@@ -289,6 +289,7 @@ pub fn help_lines() -> Vec<String> {
             ("<Space>tg", "Tag search"),
             ("<Space>bl", "Backlinks for the open note"),
             ("<Space>bm", "Link map: outgoing links and backlinks"),
+            ("<Space>g", "Note graph: drag pan, wheel zoom, click open"),
             ("Link health", "Unresolved links, ambiguous names, orphans"),
             (
                 "<Space>vv",
