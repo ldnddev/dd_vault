@@ -9665,6 +9665,25 @@ fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Enti
                 .child("No notes"),
         );
     }
+    let edge_color = theme.border_active;
+    let segments = paint.edges.clone();
+    layer = layer.child(
+        canvas(
+            move |_bounds, _window, _cx| segments,
+            move |bounds, segments, window, _cx| {
+                for segment in segments {
+                    let mut path = gpui::PathBuilder::stroke(px(1.5));
+                    path.move_to(bounds.origin + point(px(segment.x1), px(segment.y1)));
+                    path.line_to(bounds.origin + point(px(segment.x2), px(segment.y2)));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(edge_color));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full(),
+    );
     let diameter = crate::graph::NODE_RADIUS * 2.0 * paint.zoom;
     for (path, title, x, y) in &paint.nodes {
         let label = if title.is_empty() { path.clone() } else { title.clone() };
