@@ -282,6 +282,11 @@ pub(crate) fn code_ranges(src: &str) -> Vec<(usize, usize)> {
         let mut cursor = index + len;
         let mut closed = false;
         while cursor < n && !in_code(&ranges, cursor) {
+            // CommonMark code spans are inline: a blank line ends the paragraph
+            // and leaves an unmatched opener as ordinary text.
+            if chars[cursor] == '\n' && next_line_is_blank(&chars, cursor) {
+                break;
+            }
             if chars[cursor] == '`' {
                 let mut run = 0usize;
                 while cursor + run < n
@@ -306,6 +311,15 @@ pub(crate) fn code_ranges(src: &str) -> Vec<(usize, usize)> {
         }
     }
     ranges
+}
+
+/// True when the line after the newline at `newline` is empty or only spaces and tabs.
+fn next_line_is_blank(chars: &[char], newline: usize) -> bool {
+    let mut index = newline + 1;
+    while index < chars.len() && matches!(chars[index], ' ' | '\t' | '\r') {
+        index += 1;
+    }
+    index >= chars.len() || chars[index] == '\n'
 }
 
 fn fence_line(line: &[char]) -> Option<(char, usize)> {
@@ -630,6 +644,45 @@ mod tests {
         assert_eq!(
             link_at(src, src.find("YYYY").unwrap()).unwrap().dst_raw,
             "YYYY"
+        );
+    }
+
+    #[test]
+    fn unmatched_backtick_does_not_hide_a_later_link() {
+        // Three backticks on the first line: one span closes, the last tick does not.
+        // A blank line ends that paragraph, so the later link and tag stay visible.
+        let src = "(Source: `tickets/174/PLAN.md` `10 entries 10 to 12\n\nSee [stack](../../memories/ldnddev-stack.md) #kept\n\nLater `note`.\n";
+        let note = parse_note(Path::new("projects/dd-airraid/README.md"), src);
+        let raws: Vec<_> = note
+            .links
+            .iter()
+            .map(|link| link.dst_raw.as_str())
+            .collect();
+        assert!(
+            raws.contains(&"../../memories/ldnddev-stack.md"),
+            "{raws:?}"
+        );
+        assert!(note.tags.contains(&"kept".to_string()), "{:?}", note.tags);
+        assert!(link_at(src, src.find("ldnddev-stack").unwrap()).is_some());
+    }
+
+    #[test]
+    fn code_span_can_span_lines_inside_one_paragraph() {
+        let src = "See `code\n[[Hidden]] and [x](hidden.md) #secret` and [[Real]] #shown.\n";
+        let note = parse_note(Path::new("n.md"), src);
+        let raws: Vec<_> = note
+            .links
+            .iter()
+            .map(|link| link.dst_raw.as_str())
+            .collect();
+        assert!(raws.contains(&"Real"), "{raws:?}");
+        assert!(!raws.contains(&"Hidden"), "{raws:?}");
+        assert!(!raws.contains(&"hidden.md"), "{raws:?}");
+        assert!(note.tags.contains(&"shown".to_string()), "{:?}", note.tags);
+        assert!(
+            !note.tags.contains(&"secret".to_string()),
+            "{:?}",
+            note.tags
         );
     }
 
