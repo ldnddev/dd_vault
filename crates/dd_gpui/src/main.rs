@@ -6,6 +6,7 @@ mod colors;
 mod commands;
 mod editor_view;
 mod fonts;
+mod graph;
 mod git_ui;
 mod highlight;
 mod keys;

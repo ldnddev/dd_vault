@@ -213,6 +213,13 @@ const KEYMAP: &[SettingRow] = &[
         keys: "<Space>bm",
     },
     SettingRow {
+        id: SettingId::Chord(Chord::Graph),
+        page: SettingsPage::Keymap,
+        title: "Graph",
+        detail: "",
+        keys: "<Space>g",
+    },
+    SettingRow {
         id: SettingId::Chord(Chord::Picker),
         page: SettingsPage::Keymap,
         title: "Vault picker",
@@ -378,6 +385,7 @@ mod tests {
             Chord::Tags,
             Chord::Backlinks,
             Chord::LinkMap,
+            Chord::Graph,
             Chord::Daily,
             Chord::Palette,
             Chord::Preview,

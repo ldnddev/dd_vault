@@ -268,6 +268,13 @@ enum FinderKind {
     LinkMap,
 }
 
+struct GraphPress {
+    x: f32,
+    y: f32,
+    hit: Option<String>,
+    moved: bool,
+}
+
 enum Overlay {
     Prompt {
         kind: PromptKind,
@@ -303,6 +310,9 @@ enum Overlay {
     /// Right-click on a file. One row starts Move to….
     FileMenu {
         rel: PathBuf,
+    },
+    Graph {
+        board: crate::graph::GraphBoard,
     },
 }
 
@@ -389,6 +399,7 @@ pub struct Shell {
     preview_heights: Vec<f32>,
     preview_vis: usize,
     scroll_drag: Option<ScrollDrag>,
+    graph_press: Option<GraphPress>,
     tree_port: ScrollPort,
     notes_port: ScrollPort,
     preview_port: ScrollPort,
@@ -533,6 +544,7 @@ struct Frame {
     confirm: Option<String>,
     confirm_buttons: Vec<ConfirmButton>,
     overlay: Option<OverlayView>,
+    graph: Option<crate::graph::GraphPaint>,
     ai_float: Option<AiPaint>,
     help: Option<Vec<String>>,
     theme_panel: Option<AppearanceView>,
@@ -766,6 +778,7 @@ impl Shell {
             preview_heights: Vec::new(),
             preview_vis: 1,
             scroll_drag: None,
+            graph_press: None,
             tree_port: ScrollPort::new(),
             notes_port: ScrollPort::new(),
             preview_port: ScrollPort::new(),
@@ -995,6 +1008,7 @@ impl Shell {
             confirm,
             confirm_buttons,
             overlay,
+            graph: self.graph_paint(),
             ai_float,
             help,
             theme_panel,
@@ -1802,6 +1816,9 @@ impl Shell {
             Some(Overlay::Notice { .. }) => Some("Esc close"),
             Some(Overlay::MoveTo { .. }) => Some("↑↓ choose    Enter move    Esc cancel"),
             Some(Overlay::FileMenu { .. }) => Some("Enter move    Esc cancel"),
+            Some(Overlay::Graph { .. }) => {
+                Some("drag pan    wheel or +/- zoom    click a node    hjkl    Esc")
+            }
             None => None,
         }
     }
@@ -2992,6 +3009,10 @@ impl Shell {
         if event.button != MouseButton::Left {
             return;
         }
+        if self.graph_mouse_down(event) {
+            cx.notify();
+            return;
+        }
         if self.place_line_clicks(event.position) {
             cx.notify();
             return;
@@ -3126,6 +3147,10 @@ impl Shell {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_mouse_move(event) {
+            cx.notify();
+            return;
+        }
         if let Some(drag) = self.scroll_drag {
             if event.dragging() {
                 self.drag_bar(drag, event.position);
@@ -3175,6 +3200,10 @@ impl Shell {
         if event.button != MouseButton::Left {
             return;
         }
+        if self.graph_mouse_up() {
+            cx.notify();
+            return;
+        }
         if self.scroll_drag.take().is_some() {
             cx.notify();
             return;
@@ -3200,6 +3229,10 @@ impl Shell {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_wheel(event) {
+            cx.notify();
+            return;
+        }
         let dy = event.delta.pixel_delta(self.line_h).y / px(1.);
         let rows = wheel_rows(dy, self.line_h / px(1.));
         if rows == 0 {
@@ -3922,6 +3955,7 @@ impl Shell {
             Chord::Tags => self.open_finder(FinderKind::Tags),
             Chord::Backlinks => self.open_finder(FinderKind::Backlinks),
             Chord::LinkMap => self.open_finder(FinderKind::LinkMap),
+            Chord::Graph => self.open_graph(),
             Chord::Daily => self.open_daily(),
             Chord::Palette => self.open_palette(),
             Chord::Preview => self.toggle_preview(),
@@ -4145,6 +4179,9 @@ impl Shell {
             Effect::None
         } else if matches!(self.overlay, Some(Overlay::FileMenu { .. })) {
             self.handle_file_menu(press);
+            Effect::None
+        } else if matches!(self.overlay, Some(Overlay::Graph { .. })) {
+            self.handle_graph_key(press);
             Effect::None
         } else {
             Effect::None
@@ -4404,6 +4441,7 @@ impl Shell {
             PaletteAction::Backlinks => self.open_finder(FinderKind::Backlinks),
             PaletteAction::Health => self.open_finder(FinderKind::Health),
             PaletteAction::LinkMap => self.open_finder(FinderKind::LinkMap),
+            PaletteAction::Graph => self.open_graph(),
             PaletteAction::Vault => self.open_vault_picker(),
             PaletteAction::Daily => self.open_daily(),
             PaletteAction::JumpBack => self.jump_back(),
@@ -5690,6 +5728,117 @@ impl Shell {
                 }],
                 warn: false,
             }),
+            Some(Overlay::Graph { .. }) => None,
+        }
+    }
+
+    fn open_graph(&mut self) {
+        self.leader = Leader::None;
+        self.graph_press = None;
+        let Some(index) = self.open.as_ref().and_then(|open| open.index.as_ref()) else {
+            self.status = Some("Index is not ready".into());
+            return;
+        };
+        match index.note_graph() {
+            Ok(graph) => {
+                self.overlay = Some(Overlay::Graph {
+                    board: crate::graph::GraphBoard::from_graph(&graph),
+                });
+            }
+            Err(err) => self.status = Some(err.to_string()),
+        }
+    }
+
+    fn graph_paint(&self) -> Option<crate::graph::GraphPaint> {
+        match &self.overlay {
+            Some(Overlay::Graph { board }) => Some(board.paint()),
+            _ => None,
+        }
+    }
+
+    fn graph_mouse_down(&mut self, event: &MouseDownEvent) -> bool {
+        let Some(Overlay::Graph { board }) = &self.overlay else {
+            return false;
+        };
+        let x = event.position.x / px(1.);
+        let y = event.position.y / px(1.);
+        let hit = board.node_at(x, y).map(str::to_string);
+        self.graph_press = Some(GraphPress {
+            x,
+            y,
+            hit,
+            moved: false,
+        });
+        true
+    }
+
+    fn graph_mouse_move(&mut self, event: &MouseMoveEvent) -> bool {
+        let Some(origin) = self.graph_press.as_ref().map(|press| (press.x, press.y)) else {
+            return false;
+        };
+        let x = event.position.x / px(1.);
+        let y = event.position.y / px(1.);
+        let dx = x - origin.0;
+        let dy = y - origin.1;
+        if dx.hypot(dy) < 3.0 {
+            return true;
+        }
+        if let Some(Overlay::Graph { board }) = &mut self.overlay {
+            board.pan(dx, dy);
+        }
+        if let Some(press) = &mut self.graph_press {
+            press.x = x;
+            press.y = y;
+            press.moved = true;
+            press.hit = None;
+        }
+        true
+    }
+
+    fn graph_mouse_up(&mut self) -> bool {
+        let Some(press) = self.graph_press.take() else {
+            return false;
+        };
+        if press.moved {
+            return true;
+        }
+        if let Some(path) = press.hit {
+            self.overlay = None;
+            self.navigate(NavigateTo::file(PathBuf::from(path)));
+        }
+        true
+    }
+
+    fn graph_wheel(&mut self, event: &ScrollEvent) -> bool {
+        let Some(Overlay::Graph { board }) = &mut self.overlay else {
+            return false;
+        };
+        let dy = event.delta.pixel_delta(self.line_h).y / px(1.);
+        if dy == 0.0 {
+            return true;
+        }
+        let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
+        board.zoom_at(factor, 480.0, 300.0);
+        true
+    }
+
+    fn handle_graph_key(&mut self, press: KeyPress<'_>) {
+        if press.key == "escape" {
+            self.overlay = None;
+            self.graph_press = None;
+            return;
+        }
+        let Some(Overlay::Graph { board }) = &mut self.overlay else {
+            return;
+        };
+        match press.key {
+            "h" | "left" => board.pan(-48.0, 0.0),
+            "l" | "right" => board.pan(48.0, 0.0),
+            "k" | "up" => board.pan(0.0, -48.0),
+            "j" | "down" => board.pan(0.0, 48.0),
+            "=" | "+" => board.zoom_at(1.15, 480.0, 300.0),
+            "-" | "_" => board.zoom_at(1.0 / 1.15, 480.0, 300.0),
+            _ => {}
         }
     }
 
@@ -7909,6 +8058,13 @@ impl Render for Shell {
                     entity.clone(),
                 ))
             })
+            .when(frame.graph.is_some(), |this| {
+                this.child(graph_panel(
+                    &theme,
+                    frame.graph.as_ref().unwrap(),
+                    entity.clone(),
+                ))
+            })
             .when(frame.overlay.is_some(), |this| {
                 this.child(overlay_panel(
                     &theme,
@@ -9413,6 +9569,59 @@ fn line_hit(entity: Entity<Shell>, slot: LineSlot, prefix: usize) -> gpui::Div {
     )
 }
 
+fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Entity<Shell>) -> gpui::Div {
+    let mut layer = div()
+        .absolute()
+        .inset(px(0.))
+        .bg(rgb(theme.modal_background))
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .left(px(12.))
+                .text_color(rgb(theme.modal_header))
+                .child(format!(
+                    "Graph  {} notes    drag pan    wheel or +/- zoom    click open    hjkl    Esc",
+                    paint.nodes.len()
+                )),
+        );
+    if paint.empty {
+        layer = layer.child(
+            div()
+                .absolute()
+                .top(px(80.))
+                .left(px(12.))
+                .text_color(rgb(theme.text_secondary))
+                .child("No notes"),
+        );
+    }
+    let diameter = crate::graph::NODE_RADIUS * 2.0 * paint.zoom;
+    for (path, title, x, y) in &paint.nodes {
+        let label = if title.is_empty() { path.clone() } else { title.clone() };
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(x - diameter / 2.0))
+                .top(px(y - diameter / 2.0))
+                .w(px(diameter))
+                .h(px(diameter))
+                .rounded(px(diameter))
+                .bg(rgb(theme.links))
+                .border_1()
+                .border_color(rgb(theme.border_default)),
+        );
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(x + diameter / 2.0 + 4.0))
+                .top(px(y - 8.0))
+                .text_color(rgb(theme.text_primary))
+                .child(label),
+        );
+    }
+    layer
+}
+
 fn overlay_panel(theme: &GuiTheme, view: OverlayView, entity: Entity<Shell>) -> gpui::Div {
     let mut panel = div()
         .w_full()
@@ -9892,6 +10101,7 @@ fn leader_footer(leader: Leader) -> Option<(&'static [&'static str], &'static st
                 "z focus",
                 "h zen",
                 "e explore",
+                "g graph",
             ],
             "Esc cancel",
         ),

@@ -34,6 +34,7 @@ pub enum Chord {
     Tags,
     Backlinks,
     LinkMap,
+    Graph,
     Daily,
     Palette,
     Preview,
@@ -69,6 +70,7 @@ pub fn leader_step(leader: Leader, key: &str, key_char: Option<&str>) -> (Leader
             Some('z') => (Leader::None, Some(Chord::Focus)),
             Some('h') => (Leader::None, Some(Chord::Zen)),
             Some('e') => (Leader::None, Some(Chord::Explore)),
+            Some('g') => (Leader::None, Some(Chord::Graph)),
             _ => (Leader::None, None),
         },
         Leader::Vault => match ch {
@@ -165,6 +167,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         id: "link-map",
         label: "Link map",
         keys: "<Space>bm",
+    },
+    PaletteItem {
+        id: "graph",
+        label: "Graph",
+        keys: "<Space>g",
     },
     PaletteItem {
         id: "vault",
@@ -303,6 +310,7 @@ pub enum PaletteAction {
     Backlinks,
     Health,
     LinkMap,
+    Graph,
     Vault,
     Daily,
     JumpBack,
@@ -344,6 +352,7 @@ pub fn palette_action(id: &str) -> PaletteAction {
         "backlinks" => PaletteAction::Backlinks,
         "health" => PaletteAction::Health,
         "link-map" => PaletteAction::LinkMap,
+        "graph" => PaletteAction::Graph,
         "vault" => PaletteAction::Vault,
         "daily" => PaletteAction::Daily,
         "jump-back" => PaletteAction::JumpBack,
@@ -589,6 +598,10 @@ mod tests {
         assert_eq!(
             leader_step(Leader::Backlinks, "m", Some("m")),
             (Leader::None, Some(Chord::LinkMap))
+        );
+        assert_eq!(
+            leader_step(Leader::Space, "g", Some("g")).1,
+            Some(Chord::Graph)
         );
         assert_eq!(
             leader_step(Leader::Daily, "d", Some("d")),

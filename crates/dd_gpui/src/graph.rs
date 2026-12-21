@@ -1,0 +1,185 @@
+//! Desktop note graph: positions, pan, zoom, and click hit testing.
+//!
+//! Drawing lives in the shell. This module is the part that can be tested
+//! without a window.
+
+use dd_vault_core::{GraphEdge, GraphNode, NoteGraph};
+
+pub const NODE_RADIUS: f32 = 18.0;
+
+#[derive(Clone, Debug)]
+pub struct GraphPaint {
+    pub nodes: Vec<(String, String, f32, f32)>,
+    pub zoom: f32,
+    pub empty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedNode {
+    pub path: String,
+    pub title: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphBoard {
+    pub nodes: Vec<PlacedNode>,
+    pub edges: Vec<GraphEdge>,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub zoom: f32,
+}
+
+impl GraphBoard {
+    pub fn from_graph(graph: &NoteGraph) -> Self {
+        let count = graph.nodes.len();
+        let radius = if count <= 1 {
+            0.0
+        } else {
+            80.0 + (count as f32).sqrt() * 36.0
+        };
+        let nodes = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| place_node(node, index, count, radius))
+            .collect();
+        Self {
+            nodes,
+            edges: graph.edges.clone(),
+            pan_x: 480.0,
+            pan_y: 300.0,
+            zoom: 1.0,
+        }
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.pan_x += dx;
+        self.pan_y += dy;
+    }
+
+    /// Zoom around a screen point. The world point under that pixel stays put.
+    pub fn zoom_at(&mut self, factor: f32, sx: f32, sy: f32) {
+        let (world_x, world_y) = self.screen_to_world(sx, sy);
+        self.zoom = (self.zoom * factor).clamp(0.25, 4.0);
+        self.pan_x = sx - world_x * self.zoom;
+        self.pan_y = sy - world_y * self.zoom;
+    }
+
+    pub fn screen_to_world(&self, sx: f32, sy: f32) -> (f32, f32) {
+        (
+            (sx - self.pan_x) / self.zoom,
+            (sy - self.pan_y) / self.zoom,
+        )
+    }
+
+    pub fn world_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.zoom + self.pan_x, y * self.zoom + self.pan_y)
+    }
+
+    pub fn node_at(&self, sx: f32, sy: f32) -> Option<&str> {
+        let radius = NODE_RADIUS * self.zoom;
+        let mut best: Option<(f32, usize)> = None;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let (x, y) = self.world_to_screen(node.x, node.y);
+            let distance = (x - sx).hypot(y - sy);
+            if distance <= radius && best.is_none_or(|(so_far, _)| distance < so_far) {
+                best = Some((distance, index));
+            }
+        }
+        best.map(|(_, index)| self.nodes[index].path.as_str())
+    }
+
+    pub fn paint(&self) -> GraphPaint {
+        GraphPaint {
+            nodes: self
+                .screen_nodes()
+                .into_iter()
+                .map(|(path, title, x, y)| (path.to_string(), title.to_string(), x, y))
+                .collect(),
+            zoom: self.zoom,
+            empty: self.nodes.is_empty(),
+        }
+    }
+
+    pub fn screen_nodes(&self) -> Vec<(&str, &str, f32, f32)> {
+        self.nodes
+            .iter()
+            .map(|node| {
+                let (x, y) = self.world_to_screen(node.x, node.y);
+                (node.path.as_str(), node.title.as_str(), x, y)
+            })
+            .collect()
+    }
+}
+
+fn place_node(node: &GraphNode, index: usize, count: usize, radius: f32) -> PlacedNode {
+    let (x, y) = if count <= 1 {
+        (0.0, 0.0)
+    } else {
+        let angle = index as f32 / count as f32 * std::f32::consts::TAU;
+        (angle.cos() * radius, angle.sin() * radius)
+    };
+    PlacedNode {
+        path: node.path.clone(),
+        title: node.title.clone(),
+        x,
+        y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(count: usize) -> NoteGraph {
+        NoteGraph {
+            nodes: (0..count)
+                .map(|index| GraphNode {
+                    path: format!("notes/{index}.md"),
+                    title: format!("Note {index}"),
+                    folder: "notes".into(),
+                    tags: Vec::new(),
+                })
+                .collect(),
+            edges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_node_is_placed_and_an_empty_graph_has_none() {
+        let board = GraphBoard::from_graph(&sample(56));
+        assert_eq!(board.nodes.len(), 56);
+        assert_eq!(board.screen_nodes().len(), 56);
+        assert!(board.nodes.iter().all(|node| node.x.is_finite() && node.y.is_finite()));
+        let paths: std::collections::HashSet<_> = board.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(paths.len(), 56);
+        let empty = GraphBoard::from_graph(&sample(0));
+        assert!(empty.nodes.is_empty());
+        assert!(empty.node_at(0.0, 0.0).is_none());
+        assert!(empty.screen_nodes().is_empty());
+    }
+
+    #[test]
+    fn click_opens_the_node_under_the_pointer() {
+        let mut board = GraphBoard::from_graph(&sample(3));
+        let (path, _, x, y) = board.screen_nodes()[0];
+        let path = path.to_string();
+        assert_eq!(board.node_at(x, y), Some(path.as_str()));
+        assert!(board.node_at(x + NODE_RADIUS + 4.0, y).is_none());
+        board.pan(50.0, -20.0);
+        assert!(board.node_at(x, y).is_none());
+        assert_eq!(board.node_at(x + 50.0, y - 20.0), Some(path.as_str()));
+    }
+
+    #[test]
+    fn zoom_keeps_the_node_under_the_cursor() {
+        let mut board = GraphBoard::from_graph(&sample(2));
+        let (path, _, x, y) = board.screen_nodes()[1];
+        let path = path.to_string();
+        board.zoom_at(2.0, x, y);
+        assert!((board.zoom - 2.0).abs() < 0.001);
+        assert_eq!(board.node_at(x, y), Some(path.as_str()));
+    }
+}
