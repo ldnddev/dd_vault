@@ -1,4 +1,7 @@
 //! Daily notes: `notes/daily/YYYY-MM-DD.md` (path overridable).
+//!
+//! The directory is created on first use, including when a vault was adopted
+//! with `create_default_dirs = false` and `notes/daily` does not exist yet.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -1,4 +1,7 @@
 //! Clipboard image paste → `assets/<note-stem>-<ts>.png`.
+//!
+//! `write_vault_file` creates `assets/` when it is missing, so a vault adopted
+//! without the default folders still accepts a paste.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

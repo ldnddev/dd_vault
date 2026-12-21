@@ -37,12 +37,84 @@ fn init_creates_layout_and_is_idempotent() {
 }
 
 #[test]
-fn open_requires_metadata_dir() {
+fn open_existing_markdown_folder_adds_only_metadata() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("mimir");
+    fs::create_dir_all(root.join("projects/dd-airraid")).expect("proj");
+    write(&root.join("projects/dd-airraid/README.md"), "# Air\n");
+    write(&root.join(".gitignore"), ".dd_vault-*/\n");
+
+    let vault = open(&root).expect("open without init");
+    assert!(vault.meta_dir.ends_with(".dd_vault-mimir"));
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("assets").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).expect("gi"),
+        ".dd_vault-*/\n"
+    );
+    let cfg = fs::read_to_string(vault.meta_dir.join("config.toml")).expect("cfg");
+    assert!(cfg.contains("create_default_dirs = false"), "{cfg}");
+
+    reindex(&vault).expect("reindex");
+    init(&root).expect("init again");
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("assets").exists());
+    assert!(!root.join("notes/daily").exists());
+    assert!(!root.join("notes/projects").exists());
+}
+
+#[test]
+fn init_existing_markdown_folder_skips_the_scaffold() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("mimir");
+    write(&root.join("README.md"), "# Vault\n");
+    let vault = init(&root).expect("init");
+    assert!(vault.meta_dir.join("config.toml").is_file());
+    assert!(vault.meta_dir.join("cache/preview").is_dir());
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("assets").exists());
+}
+
+#[test]
+fn open_empty_folder_does_not_scaffold() {
     let dir = tempfile::tempdir().expect("tmp");
     let root = dir.path().join("plain");
     fs::create_dir_all(&root).expect("mkdir");
     let err = open(&root).expect_err("not a vault");
     assert!(matches!(err, Error::NotAVault(_)));
+    assert!(root.read_dir().expect("read").next().is_none());
+}
+
+#[test]
+fn create_default_dirs_false_leaves_deleted_folders_gone() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("vault");
+    let vault = init(&root).expect("init");
+    let cfg = vault.meta_dir.join("config.toml");
+    let mut text = fs::read_to_string(&cfg).expect("cfg");
+    text.push_str("create_default_dirs = false\n");
+    fs::write(&cfg, text).expect("write cfg");
+    fs::remove_dir_all(root.join("notes")).expect("rm notes");
+    fs::remove_dir_all(root.join("assets")).expect("rm assets");
+    open(&root).expect("open");
+    reindex(&vault).expect("reindex");
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("assets").exists());
+}
+
+#[test]
+fn daily_and_image_write_create_missing_parents() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("mimir");
+    write(&root.join("README.md"), "# Hi\n");
+    open(&root).expect("open");
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("assets").exists());
+    let rel = crate::ensure_daily(&root, "notes/daily", "2026-12-21").expect("daily");
+    assert_eq!(rel, Path::new("notes/daily/2026-12-21.md"));
+    assert!(root.join(&rel).is_file());
+    crate::write_vault_file(&root, Path::new("assets/shot.png"), b"png").expect("paste");
+    assert!(root.join("assets/shot.png").is_file());
 }
 
 #[test]
