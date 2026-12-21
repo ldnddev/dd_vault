@@ -323,6 +323,7 @@ pub fn link_at(src: &str, cursor: usize) -> Option<ParsedLink> {
 }
 
 pub fn located_links(src: &str) -> Vec<LocatedLink> {
+    let ranges = code_ranges(src);
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut out = Vec::new();
@@ -373,8 +374,49 @@ pub fn located_links(src: &str) -> Vec<LocatedLink> {
         i += 1;
     }
     out.extend(scan_bare_urls(&chars, &out));
+    out.retain(|link| !overlaps(&ranges, link.start, link.end));
     out.sort_by_key(|l| l.start);
     out
+}
+
+/// True when `path` ends with `suffix` on whole folder boundaries.
+///
+/// `projects/dd-launcher/README.md` matches `dd-launcher/README`.
+/// `xdd-launcher/README.md` does not. Comparison is case-sensitive.
+/// The last component may omit `.md`.
+pub(crate) fn suffix_note_match(path: &str, suffix: &str) -> bool {
+    let Some(suf_parts) = suffix_parts(suffix) else {
+        return false;
+    };
+    let path_parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if suf_parts.is_empty() || path_parts.len() < suf_parts.len() {
+        return false;
+    }
+    let start = path_parts.len() - suf_parts.len();
+    for (offset, part) in suf_parts.iter().enumerate().take(suf_parts.len() - 1) {
+        if path_parts[start + offset] != part.as_str() {
+            return false;
+        }
+    }
+    file_component_eq(path_parts[path_parts.len() - 1], suf_parts.last().unwrap())
+}
+
+fn suffix_parts(suffix: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for part in suffix.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => parts.push(other.to_string()),
+        }
+    }
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn file_component_eq(path_file: &str, suffix_file: &str) -> bool {
+    path_file == suffix_file
+        || path_file.strip_suffix(".md") == Some(suffix_file)
+        || suffix_file.strip_suffix(".md") == Some(path_file)
 }
 
 pub fn is_external_url(url: &str) -> bool {
@@ -511,31 +553,11 @@ fn parse_wikilinks(body: &str) -> Vec<ParsedLink> {
 }
 
 fn parse_md_links(body: &str) -> Vec<ParsedLink> {
-    let mut links = Vec::new();
-    let mut rest = body;
-    while let Some(start) = rest.find("](") {
-        rest = &rest[start + 2..];
-        let Some(end) = rest.find(')') else {
-            break;
-        };
-        let url = rest[..end].trim();
-        rest = &rest[end + 1..];
-        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with('#') {
-            continue;
-        }
-        let (dst, heading) = match url.split_once('#') {
-            Some((d, h)) => (d.trim().to_string(), Some(h.trim().to_string())),
-            None => (url.to_string(), None),
-        };
-        if dst.ends_with(".md") || dst.contains('/') || !dst.contains(':') {
-            links.push(ParsedLink {
-                dst_raw: dst,
-                dst_heading: heading,
-                kind: LinkKind::Md,
-            });
-        }
-    }
-    links
+    located_links(body)
+        .into_iter()
+        .filter(|link| link.link.kind == LinkKind::Md)
+        .map(|link| link.link)
+        .collect()
 }
 
 #[cfg(test)]
@@ -554,6 +576,50 @@ mod tests {
         assert!(p.tags.contains(&"a".to_string()));
         assert!(p.tags.contains(&"tagC".to_string()));
         assert_eq!(p.headings[0].text, "Heading");
+    }
+
+    #[test]
+    fn wikilinks_inside_code_are_not_links() {
+        let src = "See [[Real]] and `[[Hidden]]`\n```\n[[Fenced]]\n```\n[[YYYY]]\n";
+        let note = parse_note(Path::new("n.md"), src);
+        let raws: Vec<_> = note
+            .links
+            .iter()
+            .map(|link| link.dst_raw.as_str())
+            .collect();
+        assert!(raws.contains(&"Real"), "{raws:?}");
+        assert!(raws.contains(&"YYYY"), "{raws:?}");
+        assert!(!raws.contains(&"Hidden"), "{raws:?}");
+        assert!(!raws.contains(&"Fenced"), "{raws:?}");
+        assert!(link_at(src, src.find("Hidden").unwrap()).is_none());
+        assert_eq!(
+            link_at(src, src.find("YYYY").unwrap()).unwrap().dst_raw,
+            "YYYY"
+        );
+    }
+
+    #[test]
+    fn suffix_match_uses_whole_folder_boundaries() {
+        assert!(suffix_note_match(
+            "projects/dd-launcher/README.md",
+            "dd-launcher/README"
+        ));
+        assert!(!suffix_note_match(
+            "xdd-launcher/README.md",
+            "dd-launcher/README"
+        ));
+        assert!(!suffix_note_match(
+            "projects/dd-launcher/README.md",
+            "launcher/README"
+        ));
+        assert!(!suffix_note_match(
+            "projects/dd-launcher/README.md",
+            "DD-launcher/README"
+        ));
+        assert!(suffix_note_match(
+            "projects/dd-launcher/README.md",
+            "dd-launcher/README.md"
+        ));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::parse::{code_ranges, located_links, overlaps, parse_note, LinkKind, LocatedLink};
+use crate::parse::{
+    code_ranges, located_links, overlaps, parse_note, suffix_note_match, LinkKind, LocatedLink,
+};
 use crate::tree::walk_tree;
 use crate::{move_entry, read_vault_bytes, read_vault_text, write_vault_nofollow, Error};
 
@@ -788,7 +790,22 @@ impl Catalog {
                 return Resolved::Exact(candidate);
             }
         }
-        if relative_only || dst.contains('/') || dst.contains('\\') {
+        if dst.contains('/') || dst.contains('\\') {
+            let mut hits: Vec<String> = self
+                .notes
+                .iter()
+                .filter(|note| suffix_note_match(&note.path, dst))
+                .map(|note| note.path.clone())
+                .collect();
+            hits.sort();
+            hits.dedup();
+            return match hits.len() {
+                0 => Resolved::Missing,
+                1 => Resolved::Exact(hits.remove(0)),
+                _ => Resolved::Ambiguous(hits),
+            };
+        }
+        if relative_only {
             return Resolved::Missing;
         }
         let mut hits = Vec::new();
@@ -1056,6 +1073,30 @@ mod tests {
             "[[notes/projects/Atlas/Review#Budget|Costs]]\n"
         );
         assert!(!root.join("notes/projects/Beacon/Review.md").exists());
+    }
+
+    #[test]
+    fn moving_a_note_keeps_a_suffix_wikilink_pointing_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("projects/dd-launcher")).unwrap();
+        fs::create_dir_all(root.join("notes/archive")).unwrap();
+        fs::write(root.join("projects/dd-launcher/README.md"), "# Launcher\n").unwrap();
+        fs::write(root.join("notes/index.md"), "See [[dd-launcher/README]].\n").unwrap();
+        let plan = plan_move(
+            root,
+            Path::new("projects/dd-launcher/README.md"),
+            Path::new("notes/archive"),
+            Some("Launcher.md"),
+        )
+        .unwrap();
+        assert!(!plan.blocked());
+        apply_move(root, &plan, &[]).unwrap();
+        assert_eq!(
+            text(root, "notes/index.md"),
+            "See [[notes/archive/Launcher]].\n"
+        );
+        assert!(root.join("notes/archive/Launcher.md").is_file());
     }
 
     #[test]
