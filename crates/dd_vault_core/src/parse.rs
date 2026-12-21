@@ -37,7 +37,23 @@ pub struct ParsedLink {
     pub kind: LinkKind,
 }
 
+/// `inline_tags` is the default. Set it false for `frontmatter_tags_only`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseOptions {
+    pub inline_tags: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self { inline_tags: true }
+    }
+}
+
 pub fn parse_note(rel: &Path, src: &str) -> ParsedNote {
+    parse_note_with(rel, src, ParseOptions::default())
+}
+
+pub fn parse_note_with(rel: &Path, src: &str, opts: ParseOptions) -> ParsedNote {
     let stem = rel
         .file_stem()
         .and_then(|s| s.to_str())
@@ -67,7 +83,9 @@ pub fn parse_note(rel: &Path, src: &str) -> ParsedNote {
                 .map(|h| h.text.clone())
         })
         .unwrap_or(stem);
-    tags.extend(parse_hash_tags(body));
+    if opts.inline_tags {
+        tags.extend(parse_hash_tags(body));
+    }
     tags.sort();
     tags.dedup();
     let mut links = parse_wikilinks(body);
@@ -85,17 +103,27 @@ pub fn parse_note(rel: &Path, src: &str) -> ParsedNote {
 
 fn string_list(val: &Value, key: &str) -> Vec<String> {
     match val.get(key) {
-        Some(Value::Sequence(seq)) => seq
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+        Some(Value::Sequence(seq)) => seq.iter().filter_map(yaml_scalar).collect(),
         Some(Value::String(s)) => s
             .split(',')
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect(),
-        _ => Vec::new(),
+        Some(other) => yaml_scalar(other).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Frontmatter tags are stored as written, including all-digit values.
+fn yaml_scalar(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
     }
 }
 
@@ -138,25 +166,24 @@ fn parse_headings(body: &str) -> Vec<ParsedHeading> {
 }
 
 fn parse_hash_tags(body: &str) -> Vec<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let ranges = code_ranges(body);
     let mut tags = Vec::new();
-    let bytes = body.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let start_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+    while i < chars.len() {
+        if chars[i] == '#' && !in_code(&ranges, i) {
+            let start_ok = i == 0 || chars[i - 1].is_ascii_whitespace();
             if start_ok {
                 let mut j = i + 1;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'-'
-                        || bytes[j] == b'/')
-                {
+                while j < chars.len() && is_tag_char(chars[j]) && !in_code(&ranges, j) {
                     j += 1;
                 }
                 if j > i + 1 {
-                    if let Ok(tag) = std::str::from_utf8(&bytes[i + 1..j]) {
-                        tags.push(tag.to_string());
+                    let tag: String = chars[i + 1..j].iter().collect();
+                    // A letter anywhere, not a leading letter: `#3d` stays, `#211` does not.
+                    // Hex-looking names are kept when they contain a letter.
+                    if tag.chars().any(|c| c.is_ascii_alphabetic()) {
+                        tags.push(tag);
                     }
                     i = j;
                     continue;
@@ -166,6 +193,117 @@ fn parse_hash_tags(body: &str) -> Vec<String> {
         i += 1;
     }
     tags
+}
+
+fn is_tag_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '/'
+}
+
+fn in_code(ranges: &[(usize, usize)], index: usize) -> bool {
+    ranges
+        .iter()
+        .any(|(start, end)| index >= *start && index < *end)
+}
+
+/// Fenced and inline code spans, as char offsets into `src`.
+/// Shared with link rewriting so both skip the same ranges.
+pub(crate) fn code_ranges(src: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut ranges = Vec::new();
+    let mut line_at = 0usize;
+    let mut fence: Option<(char, usize, usize)> = None;
+    loop {
+        let mut line_end = line_at;
+        while line_end < n && chars[line_end] != '\n' {
+            line_end += 1;
+        }
+        if let Some((ch, len)) = fence_line(&chars[line_at..line_end]) {
+            if let Some((open_ch, open_len, open_at)) = fence {
+                if ch == open_ch && len >= open_len {
+                    let close_end = if line_end < n { line_end + 1 } else { n };
+                    ranges.push((open_at, close_end));
+                    fence = None;
+                }
+            } else {
+                fence = Some((ch, len, line_at));
+            }
+        }
+        if line_end >= n {
+            break;
+        }
+        line_at = line_end + 1;
+    }
+    if let Some((_, _, open_at)) = fence {
+        ranges.push((open_at, n));
+    }
+    let mut index = 0usize;
+    while index < n {
+        if in_code(&ranges, index) {
+            index += 1;
+            continue;
+        }
+        if chars[index] != '`' {
+            index += 1;
+            continue;
+        }
+        let mut len = 0usize;
+        while index + len < n && chars[index + len] == '`' && !in_code(&ranges, index + len) {
+            len += 1;
+        }
+        let mut cursor = index + len;
+        let mut closed = false;
+        while cursor < n && !in_code(&ranges, cursor) {
+            if chars[cursor] == '`' {
+                let mut run = 0usize;
+                while cursor + run < n
+                    && chars[cursor + run] == '`'
+                    && !in_code(&ranges, cursor + run)
+                {
+                    run += 1;
+                }
+                if run == len {
+                    ranges.push((index, cursor + run));
+                    index = cursor + run;
+                    closed = true;
+                    break;
+                }
+                cursor += run.max(1);
+                continue;
+            }
+            cursor += 1;
+        }
+        if !closed {
+            index += len.max(1);
+        }
+    }
+    ranges
+}
+
+fn fence_line(line: &[char]) -> Option<(char, usize)> {
+    let mut index = 0usize;
+    while index < line.len() && index < 3 && line[index] == ' ' {
+        index += 1;
+    }
+    if index >= line.len() {
+        return None;
+    }
+    let ch = line[index];
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while index < line.len() && line[index] == ch {
+        len += 1;
+        index += 1;
+    }
+    (len >= 3).then_some((ch, len))
+}
+
+pub(crate) fn overlaps(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    ranges
+        .iter()
+        .any(|(left, right)| start < *right && *left < end)
 }
 
 /// A wikilink or local markdown link with char offsets into `src`.
@@ -447,6 +585,35 @@ mod tests {
         let md = link_at(src, src.find("foo.md").expect("md")).expect("md");
         assert_eq!(md.dst_raw, "foo.md");
         assert!(link_at(src, 0).is_none());
+    }
+
+    #[test]
+    fn inline_tag_needs_a_letter_and_skips_code() {
+        let note = parse_note(
+            Path::new("n.md"),
+            "---\ntags: [123, godot]\n---\n#211 #65 #3d #1080p #godot #d7e0e3 #c0ffee\n`#secret`\n```\n#fenced\n```\n",
+        );
+        let tags = note.tags;
+        assert!(tags.contains(&"123".to_string()), "frontmatter {tags:?}");
+        assert!(tags.contains(&"godot".to_string()), "{tags:?}");
+        assert!(tags.contains(&"3d".to_string()), "{tags:?}");
+        assert!(tags.contains(&"1080p".to_string()), "{tags:?}");
+        assert!(tags.contains(&"d7e0e3".to_string()), "{tags:?}");
+        assert!(tags.contains(&"c0ffee".to_string()), "{tags:?}");
+        assert!(!tags.contains(&"211".to_string()), "{tags:?}");
+        assert!(!tags.contains(&"65".to_string()), "{tags:?}");
+        assert!(!tags.contains(&"secret".to_string()), "{tags:?}");
+        assert!(!tags.contains(&"fenced".to_string()), "{tags:?}");
+    }
+
+    #[test]
+    fn frontmatter_only_keeps_frontmatter_tags() {
+        let note = parse_note_with(
+            Path::new("n.md"),
+            "---\ntags: [123]\n---\n#godot #211\n",
+            ParseOptions { inline_tags: false },
+        );
+        assert_eq!(note.tags, vec!["123".to_string()]);
     }
 
     #[test]

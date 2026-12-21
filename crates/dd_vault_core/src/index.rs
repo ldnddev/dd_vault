@@ -7,8 +7,9 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+use crate::config::VaultConfig;
 use crate::fs_ops::{confined_path, read_prefix_nofollow};
-use crate::parse::{parse_note, LinkKind, ParsedNote};
+use crate::parse::{parse_note_with, LinkKind, ParseOptions, ParsedNote};
 use crate::skip::skip_entry_name;
 use crate::{Error, Vault};
 
@@ -124,11 +125,12 @@ impl Index {
     pub fn rebuild(vault: &Vault) -> Result<ReindexReport, Error> {
         crate::vault::ensure_layout(&vault.root, &vault.meta_dir)?;
         let idx = Self::open(&vault.meta_dir)?;
+        let inline_tags = !VaultConfig::load(&vault.meta_dir).frontmatter_tags_only;
         // Walk first so a read error never deletes the published index.
         let mut files = Vec::new();
         collect_files(&vault.root, &vault.root, &mut files)?;
         idx.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let built = idx.publish_rebuild(&files);
+        let built = idx.publish_rebuild(&files, inline_tags);
         match built {
             Ok(report) => match idx.conn.execute_batch("COMMIT;") {
                 Ok(()) => Ok(report),
@@ -144,7 +146,7 @@ impl Index {
         }
     }
 
-    fn publish_rebuild(&self, files: &[Walked]) -> Result<ReindexReport, Error> {
+    fn publish_rebuild(&self, files: &[Walked], inline_tags: bool) -> Result<ReindexReport, Error> {
         self.conn.execute_batch(
             "DELETE FROM fts_notes;
              DELETE FROM headings;
@@ -182,7 +184,7 @@ impl Index {
             if kind == "note" && f.size <= FTS_MAX_BYTES {
                 if let Ok(bytes) = read_prefix_nofollow(&f.abs, FTS_MAX_BYTES) {
                     if let Ok(src) = String::from_utf8(bytes) {
-                        let parsed = parse_note(&f.rel, &src);
+                        let parsed = parse_note_with(&f.rel, &src, ParseOptions { inline_tags });
                         self.insert_note(file_id, &parsed)?;
                         report.notes_indexed += 1;
                     }
@@ -1099,5 +1101,34 @@ mod tests {
             hits.iter().any(|hit| hit.path.contains("hello.md")),
             "{hits:?}"
         );
+    }
+
+    #[test]
+    fn frontmatter_tags_only_drops_inline_tags_and_keeps_numeric_frontmatter() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        let cfg = vault.meta_dir.join("config.toml");
+        let mut text = fs::read_to_string(&cfg).expect("cfg");
+        text.push_str("frontmatter_tags_only = true\n");
+        fs::write(&cfg, text).expect("write");
+        fs::write(
+            root.join("notes/hello.md"),
+            "---\ntags: [123, godot]\n---\n#211 #godot #inline\n",
+        )
+        .expect("note");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let names: Vec<String> = {
+            let mut stmt = idx
+                .conn
+                .prepare("SELECT name FROM tags ORDER BY name")
+                .expect("prep");
+            stmt.query_map([], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("rows")
+        };
+        assert_eq!(names, vec!["123".to_string(), "godot".to_string()]);
     }
 }

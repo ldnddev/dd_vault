@@ -23,6 +23,10 @@ pub struct VaultConfig {
     /// this set to false, and only `.dd_vault-<name>/` is added.
     #[serde(default = "default_true")]
     pub create_default_dirs: bool,
+    /// When true, the index keeps frontmatter `tags` and ignores inline `#tags`.
+    /// Frontmatter values are never filtered. Default off.
+    #[serde(default)]
+    pub frontmatter_tags_only: bool,
     #[serde(default)]
     pub secret_patterns: Vec<String>,
 }
@@ -34,6 +38,7 @@ impl Default for VaultConfig {
             wrap: true,
             daily_note_path: default_daily(),
             create_default_dirs: true,
+            frontmatter_tags_only: false,
             secret_patterns: Vec::new(),
         }
     }

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::parse::{located_links, parse_note, LinkKind, LocatedLink};
+use crate::parse::{code_ranges, located_links, overlaps, parse_note, LinkKind, LocatedLink};
 use crate::tree::walk_tree;
 use crate::{move_entry, read_vault_bytes, read_vault_text, write_vault_nofollow, Error};
 
@@ -932,111 +932,6 @@ fn trim_counts(chars: &[char]) -> (usize, usize) {
     } else {
         (lead, trail)
     }
-}
-
-fn code_ranges(src: &str) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut ranges = Vec::new();
-    let mut line_at = 0usize;
-    let mut fence: Option<(char, usize, usize)> = None;
-    loop {
-        let mut line_end = line_at;
-        while line_end < n && chars[line_end] != '\n' {
-            line_end += 1;
-        }
-        if let Some((ch, len)) = fence_line(&chars[line_at..line_end]) {
-            if let Some((open_ch, open_len, open_at)) = fence {
-                if ch == open_ch && len >= open_len {
-                    let close_end = if line_end < n { line_end + 1 } else { n };
-                    ranges.push((open_at, close_end));
-                    fence = None;
-                }
-            } else {
-                fence = Some((ch, len, line_at));
-            }
-        }
-        if line_end >= n {
-            break;
-        }
-        line_at = line_end + 1;
-    }
-    if let Some((_, _, open_at)) = fence {
-        ranges.push((open_at, n));
-    }
-    let mut index = 0usize;
-    while index < n {
-        if covered(&ranges, index) {
-            index += 1;
-            continue;
-        }
-        if chars[index] != '`' {
-            index += 1;
-            continue;
-        }
-        let mut len = 0usize;
-        while index + len < n && chars[index + len] == '`' && !covered(&ranges, index + len) {
-            len += 1;
-        }
-        let mut cursor = index + len;
-        let mut closed = false;
-        while cursor < n && !covered(&ranges, cursor) {
-            if chars[cursor] == '`' {
-                let mut run = 0usize;
-                while cursor + run < n
-                    && chars[cursor + run] == '`'
-                    && !covered(&ranges, cursor + run)
-                {
-                    run += 1;
-                }
-                if run == len {
-                    ranges.push((index, cursor + run));
-                    index = cursor + run;
-                    closed = true;
-                    break;
-                }
-                cursor += run.max(1);
-                continue;
-            }
-            cursor += 1;
-        }
-        if !closed {
-            index += len.max(1);
-        }
-    }
-    ranges
-}
-
-fn fence_line(line: &[char]) -> Option<(char, usize)> {
-    let mut index = 0usize;
-    while index < line.len() && index < 3 && line[index] == ' ' {
-        index += 1;
-    }
-    if index >= line.len() {
-        return None;
-    }
-    let ch = line[index];
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let mut len = 0usize;
-    while index < line.len() && line[index] == ch {
-        len += 1;
-        index += 1;
-    }
-    (len >= 3).then_some((ch, len))
-}
-
-fn covered(ranges: &[(usize, usize)], index: usize) -> bool {
-    ranges
-        .iter()
-        .any(|(start, end)| index >= *start && index < *end)
-}
-
-fn overlaps(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
-    ranges
-        .iter()
-        .any(|(left, right)| start < *right && *left < end)
 }
 
 fn slice_at(text: &str, start: usize, end: usize) -> String {
