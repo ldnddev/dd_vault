@@ -120,6 +120,29 @@ pub struct HealthItem {
     pub detail: String,
 }
 
+/// Notes and merged note-to-note edges. Repeated links between the same pair
+/// are one edge with `count`. A note linking to itself is omitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphNode {
+    pub path: String,
+    pub title: String,
+    pub folder: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphEdge {
+    pub src: String,
+    pub dst: String,
+    pub count: u32,
+}
+
 impl LinkHealth {
     pub fn is_clean(&self) -> bool {
         self.unresolved.is_empty() && self.ambiguous.is_empty() && self.orphans.is_empty()
@@ -508,6 +531,70 @@ impl Index {
     }
 
     /// Notes that link to `note_path`, including embeds.
+    /// Every note, plus one edge per distinct resolved note-to-note link.
+    pub fn note_graph(&self) -> Result<NoteGraph, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, n.title FROM notes n
+             JOIN files f ON f.id = n.file_id
+             ORDER BY f.path",
+        )?;
+        let notes: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut tag_stmt = self.conn.prepare(
+            "SELECT f.path, t.name FROM note_tags nt
+             JOIN tags t ON t.id = nt.tag_id
+             JOIN files f ON f.id = nt.note_id
+             ORDER BY f.path, t.name",
+        )?;
+        let tag_rows: Vec<(String, String)> = tag_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(tag_stmt);
+        let mut tags_for: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (path, tag) in tag_rows {
+            tags_for.entry(path).or_default().push(tag);
+        }
+        let nodes = notes
+            .into_iter()
+            .map(|(path, title)| {
+                let folder = match path.rsplit_once('/') {
+                    Some((dir, _)) => dir.to_string(),
+                    None => String::new(),
+                };
+                let tags = tags_for.remove(&path).unwrap_or_default();
+                GraphNode {
+                    path,
+                    title,
+                    folder,
+                    tags,
+                }
+            })
+            .collect();
+        let mut edge_stmt = self.conn.prepare(
+            "SELECT src.path, dst.path, COUNT(*)
+             FROM links l
+             JOIN files src ON src.id = l.src_note_id
+             JOIN files dst ON dst.id = l.dst_note_id
+             WHERE src.path != dst.path
+             GROUP BY src.path, dst.path
+             ORDER BY src.path, dst.path",
+        )?;
+        let edges = edge_stmt
+            .query_map([], |row| {
+                let count: i64 = row.get(2)?;
+                Ok(GraphEdge {
+                    src: row.get(0)?,
+                    dst: row.get(1)?,
+                    count: count.max(0) as u32,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(NoteGraph { nodes, edges })
+    }
+
     pub fn backlinks(&self, note_path: &str) -> Result<Vec<Backlink>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT src.path, n.title, COALESCE(l.src_line, 0), l.kind, l.dst_raw
@@ -1566,6 +1653,42 @@ mod tests {
             .any(|item| item.path == "notes/orphan.md"));
         assert!(report.ambiguous.iter().any(|item| item.shown == "Plan"));
         assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn note_graph_merges_repeat_edges_and_drops_self_links() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::write(
+            root.join("notes/a.md"),
+            "---\ntags: [alpha]\n---\nSee [[b]] and [[b#H|again]] and [[a]].\n",
+        )
+        .expect("a");
+        fs::write(root.join("notes/b.md"), "# B\n").expect("b");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let graph = idx.note_graph().expect("graph");
+        assert!(graph.nodes.len() >= 2, "{:?}", graph.nodes);
+        let a = graph
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/a.md")
+            .expect("a");
+        assert_eq!(a.folder, "notes");
+        assert_eq!(a.tags, vec!["alpha".to_string()]);
+        assert_eq!(graph.edges.len(), 1, "{:?}", graph.edges);
+        assert_eq!(graph.edges[0].src, "notes/a.md");
+        assert_eq!(graph.edges[0].dst, "notes/b.md");
+        assert_eq!(graph.edges[0].count, 2);
+        let empty = tempfile::tempdir().expect("empty");
+        let empty_root = empty.path().join("bare");
+        let empty_vault = init(&empty_root).expect("init");
+        Index::rebuild(&empty_vault).expect("rebuild");
+        let empty_idx = Index::open(&empty_vault.meta_dir).expect("open");
+        let empty_graph = empty_idx.note_graph().expect("empty");
+        assert!(empty_graph.nodes.is_empty());
+        assert!(empty_graph.edges.is_empty());
     }
 
     fn dir_names(root: &Path) -> Vec<String> {
