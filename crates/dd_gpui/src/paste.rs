@@ -1,4 +1,7 @@
 //! Clipboard image filenames. The shell reads the clipboard and writes the file.
+//!
+//! The write goes through `write_vault_file`, which creates `assets/` on first
+//! use when that folder is not already there.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

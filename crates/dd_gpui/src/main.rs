@@ -44,12 +44,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Create a vault (folder, .dd_vault-<name>/, .gitignore, notes/, assets/)
+    /// Create a vault. A new folder gets notes/, assets/, and .dd_vault-<name>/.
+    /// An existing Markdown folder gets only .dd_vault-<name>/.
     Init {
         /// Directory to create or reuse (default: current directory)
         path: Option<PathBuf>,
     },
-    /// Register a vault and open the window
+    /// Register a vault and open the window.
+    /// An existing Markdown folder gets .dd_vault-<name>/ without notes/ or assets/.
     Open { path: PathBuf },
 }
 

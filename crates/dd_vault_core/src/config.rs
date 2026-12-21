@@ -16,6 +16,13 @@ pub struct VaultConfig {
     pub wrap: bool,
     #[serde(default = "default_daily")]
     pub daily_note_path: String,
+    /// When true, `init`, `open`, and reindex create `notes/` and `assets/`.
+    ///
+    /// Missing from older config files, so those vaults keep today's behavior.
+    /// A folder that already contains Markdown outside `notes/` is adopted with
+    /// this set to false, and only `.dd_vault-<name>/` is added.
+    #[serde(default = "default_true")]
+    pub create_default_dirs: bool,
     #[serde(default)]
     pub secret_patterns: Vec<String>,
 }
@@ -26,6 +33,7 @@ impl Default for VaultConfig {
             preview: true,
             wrap: true,
             daily_note_path: default_daily(),
+            create_default_dirs: true,
             secret_patterns: Vec::new(),
         }
     }
