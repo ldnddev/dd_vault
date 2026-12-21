@@ -5,12 +5,7 @@
 use std::path::PathBuf;
 
 use dd_edit::Editor;
-use dd_vault_core::{validate_entry_name, Backlink, Jump};
-
-/// One backlinks row: source title, file line, and link kind.
-pub fn backlink_row(row: &Backlink) -> String {
-    format!("{}  {}", row.src_title, row.detail())
-}
+use dd_vault_core::{validate_entry_name, Jump};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Leader {
@@ -506,26 +501,6 @@ fn chord_char(key: &str, key_char: Option<&str>) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backlink_row_names_the_line_and_kind() {
-        let row = backlink_row(&Backlink {
-            src_path: "notes/from.md".into(),
-            src_title: "From".into(),
-            line: 4,
-            kind: "embed".into(),
-            shown: "target".into(),
-        });
-        assert_eq!(row, "From  line 4 · embed");
-        let wiki = backlink_row(&Backlink {
-            src_path: "a.md".into(),
-            src_title: "A".into(),
-            line: 0,
-            kind: "wiki".into(),
-            shown: "b".into(),
-        });
-        assert_eq!(wiki, "A  wikilink");
-    }
 
     #[test]
     fn space_chords_match_the_terminal_leader() {
