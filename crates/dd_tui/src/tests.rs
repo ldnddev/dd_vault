@@ -2902,6 +2902,36 @@ fn backlinks_finder_lists_the_line_and_kind() {
 }
 
 #[test]
+fn link_map_shows_outgoing_and_backlinks() {
+    let (_dir, mut app) = vault_app();
+    let root = app.vault.as_ref().unwrap().root.clone();
+    std::fs::write(root.join("notes/target.md"), "# Target\n").unwrap();
+    std::fs::write(
+        root.join("notes/from.md"),
+        "See [[target]] and [[missing]].\n",
+    )
+    .unwrap();
+    let vault = app.vault.clone().unwrap();
+    dd_vault_core::Index::rebuild(&vault).unwrap();
+    app.index = Some(dd_vault_core::Index::open(&vault.meta_dir).unwrap());
+    app.open_file(std::path::PathBuf::from("notes/target.md"));
+    app.open_finder(FinderKind::LinkMap);
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("Outgoing"), "{text}");
+    assert!(text.contains("(none)"), "{text}");
+    assert!(text.contains("Backlinks"), "{text}");
+    assert!(text.contains("from"), "{text}");
+    assert!(text.contains("line 1 · wikilink"), "{text}");
+    insta::assert_snapshot!(text);
+    send_key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        app.modal.is_some(),
+        "a heading or empty row does not open a note"
+    );
+}
+
+#[test]
 fn gf_exact_path_opens_that_note_and_a_short_name_asks() {
     let (_dir, mut app) = vault_app();
     let root = app.vault.as_ref().unwrap().root.clone();
@@ -3382,7 +3412,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("35 of 35"), "{palette}");
+    assert!(palette.contains("36 of 36"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

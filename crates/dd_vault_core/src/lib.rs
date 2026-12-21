@@ -39,8 +39,8 @@ pub use guard::{
     preview_split_rows, text_stamp, DiskSave,
 };
 pub use index::{
-    link_health, marked_parts, Backlink, FileHit, GraphEdge, GraphNode, Index, LinkHealth,
-    NoteGraph, ResolvedLink,
+    link_health, link_map_rows, marked_parts, Backlink, FileHit, GraphEdge, GraphNode, Index,
+    LinkHealth, MapLink, MapRow, NoteGraph, ResolvedLink,
 };
 pub use jump::{Jump, JumpList};
 pub use move_links::{

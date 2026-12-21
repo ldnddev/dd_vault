@@ -147,6 +147,7 @@ pub enum FinderKind {
     Wiki,
     Backlinks,
     Health,
+    LinkMap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1468,13 +1469,16 @@ impl App {
         if kind == FinderKind::Health {
             return self.health_hits();
         }
+        if kind == FinderKind::LinkMap {
+            return self.link_map_hits();
+        }
         let indexing = self.index_rx.is_some();
         let found = self.index.as_ref().map(|idx| match kind {
             FinderKind::Files => idx.search_files(query),
             FinderKind::Content => idx.search_content(query),
             FinderKind::Tags => idx.search_tags(query),
             FinderKind::Wiki => idx.search_wiki(query),
-            FinderKind::Backlinks | FinderKind::Health => Ok(Vec::new()),
+            FinderKind::Backlinks | FinderKind::Health | FinderKind::LinkMap => Ok(Vec::new()),
         });
         let (label, hits) = match found {
             None => (finder_empty_label(false, indexing, false), Vec::new()),
@@ -1531,6 +1535,35 @@ impl App {
             "No matches"
         };
         hits
+    }
+
+    fn link_map_hits(&mut self) -> Vec<FileHit> {
+        let Some(rel) = self.editor.rel.clone() else {
+            self.finder_empty = "Open a note to see its link map";
+            return Vec::new();
+        };
+        let Some(idx) = self.index.as_ref() else {
+            self.finder_empty = finder_empty_label(false, self.index_rx.is_some(), false);
+            return Vec::new();
+        };
+        match idx.link_map(&rel) {
+            Ok(rows) => {
+                self.finder_empty = "No links";
+                rows.into_iter()
+                    .map(|row| FileHit {
+                        path: row.path,
+                        title: row.label,
+                        snippet: None,
+                        heading: None,
+                        at: None,
+                    })
+                    .collect()
+            }
+            Err(_) => {
+                self.finder_empty = finder_empty_label(true, false, true);
+                Vec::new()
+            }
+        }
     }
 
     fn backlink_hits(&mut self, query: &str) -> Vec<FileHit> {
@@ -1593,6 +1626,9 @@ impl App {
         let Some(hit) = hits.get(*selected).cloned() else {
             return;
         };
+        if hit.path.is_empty() {
+            return;
+        }
         let wiki = *kind == FinderKind::Wiki && self.editor.mode == dd_edit::Mode::Insert;
         self.modal = None;
         if wiki {
@@ -1987,7 +2023,7 @@ fn leader_footer(leader: Leader) -> (&'static [&'static str], &'static str) {
         Leader::SpaceF => (&["Space f…", "f: file finder"], "Esc: cancel"),
         Leader::SpaceS => (&["Space s…", "g: search notes"], "Esc: cancel"),
         Leader::SpaceT => (&["Space t…", "g: tag search"], "Esc: cancel"),
-        Leader::SpaceB => (&["Space b…", "l: backlinks"], "Esc: cancel"),
+        Leader::SpaceB => (&["Space b…", "l: backlinks", "m: link map"], "Esc: cancel"),
         Leader::SpaceN => (&["Space n…", "d: today's note"], "Esc: cancel"),
         Leader::SpaceA => (&["Space a…", "i: AI card"], "Esc: cancel"),
     }

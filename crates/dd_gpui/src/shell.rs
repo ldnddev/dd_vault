@@ -265,6 +265,7 @@ enum FinderKind {
     Wiki,
     Backlinks,
     Health,
+    LinkMap,
 }
 
 enum Overlay {
@@ -3920,6 +3921,7 @@ impl Shell {
             Chord::Content => self.open_finder(FinderKind::Content),
             Chord::Tags => self.open_finder(FinderKind::Tags),
             Chord::Backlinks => self.open_finder(FinderKind::Backlinks),
+            Chord::LinkMap => self.open_finder(FinderKind::LinkMap),
             Chord::Daily => self.open_daily(),
             Chord::Palette => self.open_palette(),
             Chord::Preview => self.toggle_preview(),
@@ -4401,6 +4403,7 @@ impl Shell {
             PaletteAction::Tags => self.open_finder(FinderKind::Tags),
             PaletteAction::Backlinks => self.open_finder(FinderKind::Backlinks),
             PaletteAction::Health => self.open_finder(FinderKind::Health),
+            PaletteAction::LinkMap => self.open_finder(FinderKind::LinkMap),
             PaletteAction::Vault => self.open_vault_picker(),
             PaletteAction::Daily => self.open_daily(),
             PaletteAction::JumpBack => self.jump_back(),
@@ -4466,6 +4469,9 @@ impl Shell {
         if kind == FinderKind::Health {
             return self.health_hits();
         }
+        if kind == FinderKind::LinkMap {
+            return self.link_map_hits();
+        }
         if kind == FinderKind::Backlinks && note_rel.is_none() {
             self.finder_empty = "Open a note to see backlinks";
             return Vec::new();
@@ -4479,7 +4485,7 @@ impl Shell {
                     FinderKind::Content => index.search_content(query),
                     FinderKind::Tags => index.search_tags(query),
                     FinderKind::Wiki => index.search_wiki(query),
-                    FinderKind::Health => Ok(Vec::new()),
+                    FinderKind::Health | FinderKind::LinkMap => Ok(Vec::new()),
                     FinderKind::Backlinks => match note_rel.clone() {
                         Some(rel) => index.backlink_hits(&rel, query),
                         None => Ok(Vec::new()),
@@ -4540,6 +4546,39 @@ impl Shell {
             "No matches"
         };
         hits
+    }
+
+    fn link_map_hits(&mut self) -> Vec<FileHit> {
+        let Some(rel) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.editor.rel.clone())
+        else {
+            self.finder_empty = "Open a note to see its link map";
+            return Vec::new();
+        };
+        let Some(index) = self.open.as_ref().and_then(|open| open.index.as_ref()) else {
+            self.finder_empty = "No matches";
+            return Vec::new();
+        };
+        match index.link_map(&rel) {
+            Ok(rows) => {
+                self.finder_empty = "No links";
+                rows.into_iter()
+                    .map(|row| FileHit {
+                        path: row.path,
+                        title: row.label,
+                        snippet: None,
+                        heading: None,
+                        at: None,
+                    })
+                    .collect()
+            }
+            Err(_) => {
+                self.finder_empty = "Link map failed";
+                Vec::new()
+            }
+        }
     }
 
     fn refresh_finder(&mut self) {
@@ -4608,6 +4647,9 @@ impl Shell {
         }) else {
             return;
         };
+        if hit.path.is_empty() {
+            return;
+        }
         let wiki = kind == FinderKind::Wiki
             && self
                 .open
@@ -5489,6 +5531,7 @@ impl Shell {
                     FinderKind::Wiki => "Wiki",
                     FinderKind::Backlinks => "Backlinks",
                     FinderKind::Health => "Link health",
+                    FinderKind::LinkMap => "Link map",
                 };
                 let count = list_count(*selected, hits.len());
                 let lines = if hits.is_empty() {
@@ -9856,7 +9899,7 @@ fn leader_footer(leader: Leader) -> Option<(&'static [&'static str], &'static st
         Leader::Files => (&["Space f…", "f: file finder"], "Esc: cancel"),
         Leader::Search => (&["Space s…", "g: search notes"], "Esc: cancel"),
         Leader::Tags => (&["Space t…", "g: tag search"], "Esc: cancel"),
-        Leader::Backlinks => (&["Space b…", "l: backlinks"], "Esc: cancel"),
+        Leader::Backlinks => (&["Space b…", "l: backlinks", "m: link map"], "Esc: cancel"),
         Leader::Daily => (&["Space n…", "d: today's note"], "Esc: cancel"),
         Leader::Ai => (&["Space a…", "i: AI card"], "Esc: cancel"),
     })
