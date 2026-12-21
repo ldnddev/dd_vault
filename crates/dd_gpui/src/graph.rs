@@ -12,6 +12,130 @@ pub struct GraphPaint {
     pub nodes: Vec<(String, String, f32, f32)>,
     pub zoom: f32,
     pub empty: bool,
+    pub caption: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphFilter {
+    pub local: bool,
+    pub anchor: String,
+    pub folder: String,
+    pub tag: String,
+}
+
+impl Default for GraphFilter {
+    fn default() -> Self {
+        Self {
+            local: false,
+            anchor: String::new(),
+            folder: String::new(),
+            tag: String::new(),
+        }
+    }
+}
+
+impl GraphFilter {
+    pub fn caption(&self) -> String {
+        let scope = if self.local { "local" } else { "all notes" };
+        let folder = if self.folder.is_empty() {
+            "any folder"
+        } else {
+            self.folder.as_str()
+        };
+        let tag = if self.tag.is_empty() {
+            "any tag"
+        } else {
+            self.tag.as_str()
+        };
+        format!("{scope}    folder: {folder}    tag: {tag}    L local    f folder    t tag")
+    }
+}
+
+/// Keep nodes that match every active filter. Tag hubs are not added.
+pub fn apply_filter(graph: &NoteGraph, filter: &GraphFilter) -> NoteGraph {
+    let mut keep: std::collections::HashSet<String> =
+        graph.nodes.iter().map(|node| node.path.clone()).collect();
+    if filter.local {
+        let mut near = std::collections::HashSet::new();
+        if !filter.anchor.is_empty() {
+            near.insert(filter.anchor.clone());
+        }
+        for edge in &graph.edges {
+            if edge.src == filter.anchor {
+                near.insert(edge.dst.clone());
+            }
+            if edge.dst == filter.anchor {
+                near.insert(edge.src.clone());
+            }
+        }
+        keep = near;
+    }
+    if !filter.folder.is_empty() {
+        keep.retain(|path| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.path == *path && node.folder == filter.folder)
+        });
+    }
+    if !filter.tag.is_empty() {
+        keep.retain(|path| {
+            graph.nodes.iter().any(|node| {
+                node.path == *path && node.tags.iter().any(|tag| tag == &filter.tag)
+            })
+        });
+    }
+    NoteGraph {
+        nodes: graph
+            .nodes
+            .iter()
+            .filter(|node| keep.contains(&node.path))
+            .cloned()
+            .collect(),
+        edges: graph
+            .edges
+            .iter()
+            .filter(|edge| keep.contains(&edge.src) && keep.contains(&edge.dst))
+            .cloned()
+            .collect(),
+    }
+}
+
+pub fn folder_choices(graph: &NoteGraph) -> Vec<String> {
+    let mut folders: Vec<String> = graph
+        .nodes
+        .iter()
+        .map(|node| node.folder.clone())
+        .filter(|folder| !folder.is_empty())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+pub fn tag_choices(graph: &NoteGraph) -> Vec<String> {
+    let mut tags: Vec<String> = graph
+        .nodes
+        .iter()
+        .flat_map(|node| node.tags.clone())
+        .collect();
+    tags.sort();
+    tags.dedup();
+    tags
+}
+
+/// Empty, then each choice, then empty again.
+pub fn cycle_choice(current: &str, choices: &[String]) -> String {
+    if choices.is_empty() {
+        return String::new();
+    }
+    if current.is_empty() {
+        return choices[0].clone();
+    }
+    match choices.iter().position(|choice| choice == current) {
+        Some(index) if index + 1 < choices.len() => choices[index + 1].clone(),
+        _ => String::new(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,7 +215,7 @@ impl GraphBoard {
         best.map(|(_, index)| self.nodes[index].path.as_str())
     }
 
-    pub fn paint(&self) -> GraphPaint {
+    pub fn paint(&self, caption: &str) -> GraphPaint {
         GraphPaint {
             nodes: self
                 .screen_nodes()
@@ -100,6 +224,7 @@ impl GraphBoard {
                 .collect(),
             zoom: self.zoom,
             empty: self.nodes.is_empty(),
+            caption: caption.to_string(),
         }
     }
 
@@ -181,5 +306,91 @@ mod tests {
         board.zoom_at(2.0, x, y);
         assert!((board.zoom - 2.0).abs() < 0.001);
         assert_eq!(board.node_at(x, y), Some(path.as_str()));
+    }
+
+    fn linked() -> NoteGraph {
+        NoteGraph {
+            nodes: vec![
+                GraphNode {
+                    path: "notes/a.md".into(),
+                    title: "A".into(),
+                    folder: "notes".into(),
+                    tags: vec!["alpha".into()],
+                },
+                GraphNode {
+                    path: "projects/b.md".into(),
+                    title: "B".into(),
+                    folder: "projects".into(),
+                    tags: vec!["dd-airraid".into()],
+                },
+                GraphNode {
+                    path: "projects/c.md".into(),
+                    title: "C".into(),
+                    folder: "projects".into(),
+                    tags: vec!["dd-airraid".into(), "alpha".into()],
+                },
+            ],
+            edges: vec![
+                GraphEdge {
+                    src: "notes/a.md".into(),
+                    dst: "projects/b.md".into(),
+                    count: 1,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn filters_narrow_by_tag_folder_and_local_neighbors() {
+        let graph = linked();
+        let all = apply_filter(&graph, &GraphFilter::default());
+        assert_eq!(all.nodes.len(), 3);
+        let tagged = apply_filter(
+            &graph,
+            &GraphFilter {
+                tag: "dd-airraid".into(),
+                ..GraphFilter::default()
+            },
+        );
+        let paths: Vec<_> = tagged.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(paths, vec!["projects/b.md", "projects/c.md"]);
+        let folder = apply_filter(
+            &graph,
+            &GraphFilter {
+                folder: "notes".into(),
+                ..GraphFilter::default()
+            },
+        );
+        assert_eq!(folder.nodes.len(), 1);
+        assert_eq!(folder.nodes[0].path, "notes/a.md");
+        let local = apply_filter(
+            &graph,
+            &GraphFilter {
+                local: true,
+                anchor: "notes/a.md".into(),
+                ..GraphFilter::default()
+            },
+        );
+        let near: Vec<_> = local.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(near, vec!["notes/a.md", "projects/b.md"]);
+        assert!(local.edges.iter().all(|edge| edge.src != "projects/c.md"));
+        let none = apply_filter(
+            &graph,
+            &GraphFilter {
+                local: true,
+                anchor: String::new(),
+                tag: "missing".into(),
+                ..GraphFilter::default()
+            },
+        );
+        let board = GraphBoard::from_graph(&none);
+        assert!(board.nodes.is_empty());
+        assert!(board.node_at(10.0, 10.0).is_none());
+        assert_eq!(
+            cycle_choice("", &folder_choices(&graph)),
+            "notes"
+        );
+        assert_eq!(cycle_choice("notes", &folder_choices(&graph)), "projects");
+        assert_eq!(cycle_choice("projects", &folder_choices(&graph)), "");
     }
 }
