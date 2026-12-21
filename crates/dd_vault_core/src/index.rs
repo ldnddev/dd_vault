@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::VaultConfig;
 use crate::fs_ops::{confined_path, read_prefix_nofollow};
-use crate::parse::{parse_note_with, LinkKind, ParseOptions, ParsedNote};
+use crate::parse::{parse_note_with, suffix_note_match, LinkKind, ParseOptions, ParsedNote};
 use crate::skip::skip_entry_name;
 use crate::{Error, Vault};
 
@@ -312,9 +312,27 @@ impl Index {
             }
         }
         if dst.contains('/') || dst.contains('\\') {
-            return Ok(ResolvedLink::Missing);
+            return self.resolve_path_suffix(dst);
         }
         self.resolve_short_name(dst)
+    }
+
+    /// Partial path after exact and relative candidates miss.
+    /// One whole-folder suffix match resolves. Several stay ambiguous.
+    fn resolve_path_suffix(&self, dst: &str) -> Result<ResolvedLink, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, n.title FROM notes n
+             JOIN files f ON f.id = n.file_id
+             ORDER BY f.path",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let matched = rows
+            .into_iter()
+            .filter(|(path, _)| suffix_note_match(path, dst))
+            .collect();
+        Ok(hits_from_rows(matched))
     }
 
     fn note_at_path(&self, path: &str) -> Result<Option<String>, Error> {
@@ -1036,6 +1054,61 @@ mod tests {
         assert!(
             short.is_none(),
             "an ambiguous short name must not pick a note"
+        );
+    }
+
+    #[test]
+    fn suffix_paths_resolve_after_exact_and_relative_miss() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::create_dir_all(root.join("projects/dd-launcher")).expect("dir");
+        fs::create_dir_all(root.join("xdd-launcher")).expect("dir");
+        fs::create_dir_all(root.join("archive/dd-launcher")).expect("dir");
+        fs::write(root.join("projects/dd-launcher/README.md"), "# Launcher\n").expect("a");
+        fs::write(root.join("xdd-launcher/README.md"), "# Nope\n").expect("b");
+        fs::write(root.join("archive/dd-launcher/README.md"), "# Other\n").expect("c");
+        fs::write(
+            root.join("projects/dd-launcher/Note.md"),
+            "See [exact](README.md).\n",
+        )
+        .expect("note");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        match idx.resolve_link("dd-launcher/README", None).expect("many") {
+            ResolvedLink::Ambiguous(hits) => {
+                let paths: Vec<_> = hits.into_iter().map(|hit| hit.path).collect();
+                assert_eq!(
+                    paths,
+                    vec![
+                        "archive/dd-launcher/README.md".to_string(),
+                        "projects/dd-launcher/README.md".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected a chooser, got {other:?}"),
+        }
+        fs::remove_file(root.join("archive/dd-launcher/README.md")).expect("rm");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        assert_eq!(
+            idx.resolve_link("dd-launcher/README", None)
+                .expect("unique"),
+            ResolvedLink::Exact("projects/dd-launcher/README.md".into())
+        );
+        assert_eq!(
+            idx.resolve_link("DD-launcher/README", None).expect("case"),
+            ResolvedLink::Missing
+        );
+        assert_eq!(
+            idx.resolve_link("README.md", Some(Path::new("projects/dd-launcher/Note.md")))
+                .expect("relative"),
+            ResolvedLink::Exact("projects/dd-launcher/README.md".into())
+        );
+        assert_eq!(
+            idx.resolve_link("projects/dd-launcher/README", None)
+                .expect("exact"),
+            ResolvedLink::Exact("projects/dd-launcher/README.md".into())
         );
     }
 
