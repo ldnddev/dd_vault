@@ -143,6 +143,23 @@ pub struct GraphEdge {
     pub count: u32,
 }
 
+/// One row of the terminal link map. An empty `path` is a heading or a link
+/// that does not open a note (missing or ambiguous).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapRow {
+    pub path: String,
+    pub label: String,
+}
+
+/// A resolved or unresolved link in the link map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapLink {
+    pub path: String,
+    pub title: String,
+    pub line: i32,
+    pub kind: String,
+}
+
 impl LinkHealth {
     pub fn is_clean(&self) -> bool {
         self.unresolved.is_empty() && self.ambiguous.is_empty() && self.orphans.is_empty()
@@ -530,7 +547,6 @@ impl Index {
         })
     }
 
-    /// Notes that link to `note_path`, including embeds.
     /// Every note, plus one edge per distinct resolved note-to-note link.
     pub fn note_graph(&self) -> Result<NoteGraph, Error> {
         let mut stmt = self.conn.prepare(
@@ -595,6 +611,82 @@ impl Index {
         Ok(NoteGraph { nodes, edges })
     }
 
+    /// Outgoing links from `note_path`. Resolved notes keep a path. Missing and
+    /// ambiguous targets stay in the list with an empty path.
+    pub fn outgoing(&self, note_path: &str) -> Result<Vec<MapLink>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.dst_raw, COALESCE(l.src_line, 0), l.kind
+             FROM links l
+             JOIN files src ON src.id = l.src_note_id
+             WHERE src.path = ?1
+             ORDER BY COALESCE(l.src_line, 0), l.id",
+        )?;
+        let rows: Vec<(String, i32, String)> = stmt
+            .query_map(params![note_path], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut links = Vec::new();
+        for (raw, line, kind) in rows {
+            match self.resolve_link(&raw, Some(Path::new(note_path)))? {
+                ResolvedLink::Exact(path) => {
+                    let title = self.note_title(&path)?.unwrap_or_else(|| path.clone());
+                    links.push(MapLink {
+                        path,
+                        title,
+                        line,
+                        kind,
+                    });
+                }
+                ResolvedLink::Ambiguous(_) => links.push(MapLink {
+                    path: String::new(),
+                    title: raw,
+                    line,
+                    kind: "ambiguous".into(),
+                }),
+                ResolvedLink::Missing => links.push(MapLink {
+                    path: String::new(),
+                    title: raw,
+                    line,
+                    kind: "missing".into(),
+                }),
+            }
+        }
+        Ok(links)
+    }
+
+    fn note_title(&self, path: &str) -> Result<Option<String>, Error> {
+        let title = self
+            .conn
+            .query_row(
+                "SELECT n.title FROM notes n
+                 JOIN files f ON f.id = n.file_id
+                 WHERE f.path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(title)
+    }
+
+    /// Outgoing links and backlinks for `note_path`, as a two-level tree.
+    pub fn link_map(&self, note_path: &str) -> Result<Vec<MapRow>, Error> {
+        let outgoing = self.outgoing(note_path)?;
+        let incoming: Vec<MapLink> = self
+            .backlinks(note_path)?
+            .into_iter()
+            .map(|row| MapLink {
+                path: row.src_path,
+                title: row.src_title,
+                line: row.line,
+                kind: row.kind,
+            })
+            .collect();
+        Ok(link_map_rows(&outgoing, &incoming))
+    }
+
+    /// Notes that link to `note_path`, including embeds.
     pub fn backlinks(&self, note_path: &str) -> Result<Vec<Backlink>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT src.path, n.title, COALESCE(l.src_line, 0), l.kind, l.dst_raw
@@ -875,6 +967,49 @@ fn link_names_existing_file(present: &HashSet<String>, raw: &str, from: &Path) -
     exact_candidates(dst, Some(from))
         .into_iter()
         .any(|path| present.contains(&path))
+}
+
+pub fn link_map_rows(outgoing: &[MapLink], incoming: &[MapLink]) -> Vec<MapRow> {
+    let mut rows = Vec::new();
+    rows.push(MapRow {
+        path: String::new(),
+        label: "Outgoing".into(),
+    });
+    push_map_links(&mut rows, outgoing);
+    rows.push(MapRow {
+        path: String::new(),
+        label: "Backlinks".into(),
+    });
+    push_map_links(&mut rows, incoming);
+    rows
+}
+
+fn push_map_links(rows: &mut Vec<MapRow>, links: &[MapLink]) {
+    if links.is_empty() {
+        rows.push(MapRow {
+            path: String::new(),
+            label: "  (none)".into(),
+        });
+        return;
+    }
+    for link in links {
+        let word = match link.kind.as_str() {
+            "embed" => "embed",
+            "md" => "markdown",
+            "missing" => "missing",
+            "ambiguous" => "ambiguous",
+            _ => "wikilink",
+        };
+        let detail = if link.line > 0 {
+            format!("line {} · {word}", link.line)
+        } else {
+            word.to_string()
+        };
+        rows.push(MapRow {
+            path: link.path.clone(),
+            label: format!("  {}  {detail}", link.title),
+        });
+    }
 }
 
 fn migrate_links_line(conn: &Connection) -> Result<(), Error> {
@@ -1689,6 +1824,32 @@ mod tests {
         let empty_graph = empty_idx.note_graph().expect("empty");
         assert!(empty_graph.nodes.is_empty());
         assert!(empty_graph.edges.is_empty());
+    }
+
+    #[test]
+    fn link_map_lists_outgoing_and_backlinks_as_a_tree() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::write(root.join("notes/b.md"), "# B\n").expect("b");
+        fs::write(root.join("notes/a.md"), "See [[b]] and [[nope]].\n").expect("a");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let rows = idx.link_map("notes/b.md").expect("map");
+        assert_eq!(rows[0].label, "Outgoing");
+        assert!(rows[0].path.is_empty());
+        assert_eq!(rows[1].label, "  (none)");
+        assert_eq!(rows[2].label, "Backlinks");
+        assert_eq!(rows[3].path, "notes/a.md");
+        assert!(rows[3].label.contains("line 1 · wikilink"), "{:?}", rows[3]);
+        let from_a = idx.link_map("notes/a.md").expect("a");
+        assert!(from_a.iter().any(|row| row.path == "notes/b.md"));
+        assert!(from_a.iter().any(|row| {
+            row.path.is_empty() && row.label.contains("nope") && row.label.contains("missing")
+        }));
+        let alone = idx.link_map("notes/missing.md").expect("none");
+        assert_eq!(alone.len(), 4);
+        assert!(alone.iter().all(|row| row.path.is_empty()));
     }
 
     fn dir_names(root: &Path) -> Vec<String> {

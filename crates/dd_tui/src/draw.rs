@@ -1058,6 +1058,7 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
         FinderKind::Wiki => format!(" Wikilink  {count} "),
         FinderKind::Backlinks => format!(" Backlinks  {count} "),
         FinderKind::Health => format!(" Link health  {count} "),
+        FinderKind::LinkMap => format!(" Link map  {count} "),
     };
     let area = centered_rect(80, 70, frame.area());
     frame.render_widget(Clear, area);
