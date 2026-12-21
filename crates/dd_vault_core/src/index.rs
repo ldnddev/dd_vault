@@ -13,7 +13,7 @@ use crate::parse::{parse_note_with, suffix_note_match, LinkKind, ParseOptions, P
 use crate::skip::skip_entry_name;
 use crate::{Error, Vault};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const FTS_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 const SCHEMA: &str = r#"
@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS links (
   dst_raw TEXT NOT NULL,
   dst_note_id INTEGER REFERENCES notes(file_id),
   dst_heading TEXT,
-  kind TEXT NOT NULL
+  kind TEXT NOT NULL,
+  src_line INTEGER
 );
 CREATE TABLE IF NOT EXISTS headings (
   id INTEGER PRIMARY KEY,
@@ -81,6 +82,36 @@ pub struct FileHit {
     pub heading: Option<String>,
     /// Char offset into the full file. `None` when the row is only a filename.
     pub at: Option<usize>,
+}
+
+/// A resolved link pointing at one note. Ambiguous links are not included:
+/// the index stores them with a null target, same as a missing note, so they
+/// are not a backlink of every candidate. Embeds are included (`kind` is
+/// `embed`). `line` is 1-based in the source file, or 0 when an older index
+/// has not been rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backlink {
+    pub src_path: String,
+    pub src_title: String,
+    pub line: i32,
+    pub kind: String,
+    pub shown: String,
+}
+
+impl Backlink {
+    /// One column of the backlinks list: line and link kind.
+    pub fn detail(&self) -> String {
+        let word = match self.kind.as_str() {
+            "embed" => "embed",
+            "md" => "markdown",
+            _ => "wikilink",
+        };
+        if self.line > 0 {
+            format!("line {} · {word}", self.line)
+        } else {
+            word.to_string()
+        }
+    }
 }
 
 /// One vault note, several notes that share a short name, or no note.
@@ -114,6 +145,7 @@ impl Index {
             .optional()?
             .flatten();
         if version.unwrap_or(0) < SCHEMA_VERSION {
+            migrate_links_line(&conn)?;
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
                 params![SCHEMA_VERSION],
@@ -232,8 +264,8 @@ impl Index {
                 LinkKind::Url => continue,
             };
             self.conn.execute(
-                "INSERT INTO links (src_note_id, dst_raw, dst_heading, kind) VALUES (?1,?2,?3,?4)",
-                params![file_id, l.dst_raw, l.dst_heading, kind],
+                "INSERT INTO links (src_note_id, dst_raw, dst_heading, kind, src_line) VALUES (?1,?2,?3,?4,?5)",
+                params![file_id, l.dst_raw, l.dst_heading, kind, l.line],
             )?;
         }
         let aliases = parsed.aliases.join(" ");
@@ -407,6 +439,56 @@ impl Index {
         })
     }
 
+    /// Notes that link to `note_path`, including embeds.
+    pub fn backlinks(&self, note_path: &str) -> Result<Vec<Backlink>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT src.path, n.title, COALESCE(l.src_line, 0), l.kind, l.dst_raw
+             FROM links l
+             JOIN files src ON src.id = l.src_note_id
+             JOIN notes n ON n.file_id = src.id
+             JOIN files dst ON dst.id = l.dst_note_id
+             WHERE dst.path = ?1
+             ORDER BY src.path, COALESCE(l.src_line, 0), l.id",
+        )?;
+        let rows = stmt
+            .query_map(params![note_path], |row| {
+                Ok(Backlink {
+                    src_path: row.get(0)?,
+                    src_title: row.get(1)?,
+                    line: row.get(2)?,
+                    kind: row.get(3)?,
+                    shown: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Finder rows for [`Self::backlinks`]. `heading` stays empty so opening
+    /// the row opens the source note, not a heading inside it.
+    pub fn backlink_hits(&self, note_path: &str, query: &str) -> Result<Vec<FileHit>, Error> {
+        let needle = query.trim().to_lowercase();
+        let mut hits = Vec::new();
+        for row in self.backlinks(note_path)? {
+            let blob = format!(
+                "{} {} {} {}",
+                row.src_title, row.src_path, row.kind, row.shown
+            );
+            if !needle.is_empty() && !blob.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let snippet = row.detail();
+            hits.push(FileHit {
+                path: row.src_path,
+                title: row.src_title,
+                snippet: Some(snippet),
+                heading: None,
+                at: None,
+            });
+        }
+        Ok(hits)
+    }
+
     pub fn search_files(&self, query: &str) -> Result<Vec<FileHit>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT f.path,
@@ -550,6 +632,18 @@ impl Index {
         }
         self.search_files(query)
     }
+}
+
+fn migrate_links_line(conn: &Connection) -> Result<(), Error> {
+    let has: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('links') WHERE name = 'src_line'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has == 0 {
+        conn.execute("ALTER TABLE links ADD COLUMN src_line INTEGER", [])?;
+    }
+    Ok(())
 }
 
 fn link_target(raw: &str) -> &str {
@@ -1203,5 +1297,83 @@ mod tests {
                 .expect("rows")
         };
         assert_eq!(names, vec!["123".to_string(), "godot".to_string()]);
+    }
+
+    #[test]
+    fn backlinks_include_line_heading_alias_and_embeds_but_not_ambiguous() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("vault");
+        let vault = init(&root).expect("init");
+        fs::create_dir_all(root.join("a")).expect("a");
+        fs::create_dir_all(root.join("b")).expect("b");
+        fs::write(root.join("notes/target.md"), "# Target\n").expect("target");
+        fs::write(root.join("a/Plan.md"), "# Plan\n").expect("a");
+        fs::write(root.join("b/Plan.md"), "# Plan\n").expect("b");
+        fs::write(
+            root.join("notes/from.md"),
+            "---\ntitle: From\n---\nSee [[target#Heading|Alias]] and ![[target]].\n[[Plan]]\n",
+        )
+        .expect("from");
+        Index::rebuild(&vault).expect("rebuild");
+        let idx = Index::open(&vault.meta_dir).expect("open");
+        let rows = idx.backlinks("notes/target.md").expect("back");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|row| {
+            row.src_path == "notes/from.md"
+                && row.kind == "wiki"
+                && row.line == 4
+                && row.shown == "target"
+        }));
+        assert!(rows.iter().any(|row| row.kind == "embed" && row.line == 4));
+        assert!(idx.backlinks("a/Plan.md").expect("amb").is_empty());
+        assert!(idx.backlinks("b/Plan.md").expect("amb").is_empty());
+        let hits = idx.backlink_hits("notes/target.md", "embed").expect("hits");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]
+            .snippet
+            .as_deref()
+            .unwrap()
+            .contains("line 4 · embed"));
+    }
+
+    #[test]
+    fn opening_a_v1_index_adds_the_line_column() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let meta = dir.path().join("meta");
+        fs::create_dir_all(&meta).expect("meta");
+        let path = meta.join("index.db");
+        {
+            let conn = Connection::open(&path).expect("create");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_migrations (version) VALUES (1);
+                 CREATE TABLE links (
+                   id INTEGER PRIMARY KEY,
+                   src_note_id INTEGER NOT NULL,
+                   dst_raw TEXT NOT NULL,
+                   dst_note_id INTEGER,
+                   dst_heading TEXT,
+                   kind TEXT NOT NULL
+                 );",
+            )
+            .expect("v1");
+        }
+        let idx = Index::open(&meta).expect("open");
+        let has: i64 = idx
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('links') WHERE name = 'src_line'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pragma");
+        assert_eq!(has, 1);
+        let version: i64 = idx
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("version");
+        assert_eq!(version, 2);
     }
 }

@@ -5,7 +5,12 @@
 use std::path::PathBuf;
 
 use dd_edit::Editor;
-use dd_vault_core::{Jump, validate_entry_name};
+use dd_vault_core::{validate_entry_name, Backlink, Jump};
+
+/// One backlinks row: source title, file line, and link kind.
+pub fn backlink_row(row: &Backlink) -> String {
+    format!("{}  {}", row.src_title, row.detail())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Leader {
@@ -16,6 +21,7 @@ pub enum Leader {
     Files,
     Search,
     Tags,
+    Backlinks,
     Daily,
     Ai,
 }
@@ -26,6 +32,7 @@ pub enum Chord {
     Files,
     Content,
     Tags,
+    Backlinks,
     Daily,
     Palette,
     Preview,
@@ -53,6 +60,7 @@ pub fn leader_step(leader: Leader, key: &str, key_char: Option<&str>) -> (Leader
             Some('f') => (Leader::Files, None),
             Some('s') => (Leader::Search, None),
             Some('t') => (Leader::Tags, None),
+            Some('b') => (Leader::Backlinks, None),
             Some('n') => (Leader::Daily, None),
             Some('a') => (Leader::Ai, None),
             Some('p') => (Leader::None, Some(Chord::Preview)),
@@ -76,6 +84,10 @@ pub fn leader_step(leader: Leader, key: &str, key_char: Option<&str>) -> (Leader
         },
         Leader::Tags => match ch {
             Some('g') => (Leader::None, Some(Chord::Tags)),
+            _ => (Leader::None, None),
+        },
+        Leader::Backlinks => match ch {
+            Some('l') => (Leader::None, Some(Chord::Backlinks)),
             _ => (Leader::None, None),
         },
         Leader::Daily => match ch {
@@ -136,6 +148,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         id: "tags",
         label: "Tag search",
         keys: "<Space>tg",
+    },
+    PaletteItem {
+        id: "backlinks",
+        label: "Backlinks",
+        keys: "<Space>bl",
     },
     PaletteItem {
         id: "vault",
@@ -271,6 +288,7 @@ pub enum PaletteAction {
     Files,
     Content,
     Tags,
+    Backlinks,
     Vault,
     Daily,
     JumpBack,
@@ -309,6 +327,7 @@ pub fn palette_action(id: &str) -> PaletteAction {
         "files" => PaletteAction::Files,
         "content" => PaletteAction::Content,
         "tags" => PaletteAction::Tags,
+        "backlinks" => PaletteAction::Backlinks,
         "vault" => PaletteAction::Vault,
         "daily" => PaletteAction::Daily,
         "jump-back" => PaletteAction::JumpBack,
@@ -464,6 +483,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backlink_row_names_the_line_and_kind() {
+        let row = backlink_row(&Backlink {
+            src_path: "notes/from.md".into(),
+            src_title: "From".into(),
+            line: 4,
+            kind: "embed".into(),
+            shown: "target".into(),
+        });
+        assert_eq!(row, "From  line 4 · embed");
+        let wiki = backlink_row(&Backlink {
+            src_path: "a.md".into(),
+            src_title: "A".into(),
+            line: 0,
+            kind: "wiki".into(),
+            shown: "b".into(),
+        });
+        assert_eq!(wiki, "A  wikilink");
+    }
+
+    #[test]
     fn space_chords_match_the_terminal_leader() {
         assert_eq!(leader_step(Leader::Space, "f", Some("f")).0, Leader::Files);
         assert_eq!(
@@ -522,6 +561,14 @@ mod tests {
         assert_eq!(
             leader_step(Leader::Tags, "g", Some("g")),
             (Leader::None, Some(Chord::Tags))
+        );
+        assert_eq!(
+            leader_step(Leader::Space, "b", Some("b")).0,
+            Leader::Backlinks
+        );
+        assert_eq!(
+            leader_step(Leader::Backlinks, "l", Some("l")),
+            (Leader::None, Some(Chord::Backlinks))
         );
         assert_eq!(
             leader_step(Leader::Daily, "d", Some("d")),

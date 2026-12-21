@@ -105,6 +105,7 @@ pub fn build_help_text(theme: &AppTheme, width: usize) -> Text<'static> {
             ("<Space>ff", "File finder"),
             ("<Space>sg", "Content search (FTS)"),
             ("<Space>tg", "Tag search"),
+            ("<Space>bl", "Backlinks for the open note"),
             (
                 "<Space>vv",
                 "Vault picker from any pane (d removes from the list)",

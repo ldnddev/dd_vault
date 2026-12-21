@@ -2880,6 +2880,28 @@ fn gf_jumps_to_heading() {
 }
 
 #[test]
+fn backlinks_finder_lists_the_line_and_kind() {
+    let (_dir, mut app) = vault_app();
+    let root = app.vault.as_ref().unwrap().root.clone();
+    std::fs::write(root.join("notes/target.md"), "# Target\n").unwrap();
+    std::fs::write(
+        root.join("notes/from.md"),
+        "See [[target#Heading|Alias]] and ![[target]].\n",
+    )
+    .unwrap();
+    let vault = app.vault.clone().unwrap();
+    dd_vault_core::Index::rebuild(&vault).unwrap();
+    app.index = Some(dd_vault_core::Index::open(&vault.meta_dir).unwrap());
+    app.open_file(std::path::PathBuf::from("notes/target.md"));
+    app.open_finder(FinderKind::Backlinks);
+    let text = buffer_text(&mut app, 80, 24);
+    assert!(text.contains("Backlinks"), "{text}");
+    assert!(text.contains("line 1 · wikilink"), "{text}");
+    assert!(text.contains("line 1 · embed"), "{text}");
+    insta::assert_snapshot!(text);
+}
+
+#[test]
 fn gf_exact_path_opens_that_note_and_a_short_name_asks() {
     let (_dir, mut app) = vault_app();
     let root = app.vault.as_ref().unwrap().root.clone();
@@ -3360,7 +3382,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("33 of 33"), "{palette}");
+    assert!(palette.contains("34 of 34"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

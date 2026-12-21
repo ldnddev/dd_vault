@@ -1056,6 +1056,7 @@ fn render_finder(frame: &mut Frame, app: &mut App) {
         FinderKind::Content => format!(" Search  {count} "),
         FinderKind::Tags => format!(" Tags  {count} "),
         FinderKind::Wiki => format!(" Wikilink  {count} "),
+        FinderKind::Backlinks => format!(" Backlinks  {count} "),
     };
     let area = centered_rect(80, 70, frame.area());
     frame.render_widget(Clear, area);

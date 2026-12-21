@@ -35,6 +35,8 @@ pub struct ParsedLink {
     pub dst_raw: String,
     pub dst_heading: Option<String>,
     pub kind: LinkKind,
+    /// 1-based line in the string passed to the parser. `0` when unknown.
+    pub line: i32,
 }
 
 /// `inline_tags` is the default. Set it false for `frontmatter_tags_only`.
@@ -90,6 +92,14 @@ pub fn parse_note_with(rel: &Path, src: &str, opts: ParseOptions) -> ParsedNote 
     tags.dedup();
     let mut links = parse_wikilinks(body);
     links.extend(parse_md_links(body));
+    let base = leading_newlines(src, body);
+    if base > 0 {
+        for link in &mut links {
+            if link.line > 0 {
+                link.line += base;
+            }
+        }
+    }
     ParsedNote {
         title,
         aliases,
@@ -99,6 +109,24 @@ pub fn parse_note_with(rel: &Path, src: &str, opts: ParseOptions) -> ParsedNote 
         body: body.to_string(),
         frontmatter_json: fm_json,
     }
+}
+
+fn leading_newlines(src: &str, body: &str) -> i32 {
+    let Some(offset) = src.len().checked_sub(body.len()) else {
+        return 0;
+    };
+    if !src.is_char_boundary(offset) || &src[offset..] != body {
+        return 0;
+    }
+    src[..offset].bytes().filter(|byte| *byte == b'\n').count() as i32
+}
+
+fn line_number(chars: &[char], index: usize) -> i32 {
+    1 + chars
+        .iter()
+        .take(index.min(chars.len()))
+        .filter(|ch| **ch == '\n')
+        .count() as i32
 }
 
 fn string_list(val: &Value, key: &str) -> Vec<String> {
@@ -374,6 +402,9 @@ pub fn located_links(src: &str) -> Vec<LocatedLink> {
         i += 1;
     }
     out.extend(scan_bare_urls(&chars, &out));
+    for link in &mut out {
+        link.link.line = line_number(&chars, link.start);
+    }
     out.retain(|link| !overlaps(&ranges, link.start, link.end));
     out.sort_by_key(|l| l.start);
     out
@@ -445,6 +476,7 @@ fn parse_wiki_target(inner: &str, embed: bool) -> Option<ParsedLink> {
         } else {
             LinkKind::Wiki
         },
+        line: 0,
     })
 }
 
@@ -457,6 +489,7 @@ fn parse_md_target(url: &str) -> Option<ParsedLink> {
             dst_raw: url.to_string(),
             dst_heading: None,
             kind: LinkKind::Url,
+            line: 0,
         });
     }
     let (dst, heading) = match url.split_once('#') {
@@ -468,6 +501,7 @@ fn parse_md_target(url: &str) -> Option<ParsedLink> {
             dst_raw: dst,
             dst_heading: heading,
             kind: LinkKind::Md,
+            line: 0,
         })
     } else {
         None
@@ -502,6 +536,7 @@ fn scan_bare_urls(chars: &[char], existing: &[LocatedLink]) -> Vec<LocatedLink> 
                     dst_raw: url,
                     dst_heading: None,
                     kind: LinkKind::Url,
+                    line: 0,
                 },
             });
             i = j;
