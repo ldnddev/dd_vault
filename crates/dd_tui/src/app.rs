@@ -15,8 +15,8 @@ use crossterm::terminal::{
 use dd_edit::{Action, Editor};
 use dd_render::PreviewPalette;
 use dd_vault_core::{
-    open, FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, Paths, Registry, ReindexReport,
-    Vault,
+    link_health, open, FileHit, GitOpResult, GitStatus, Index, Jump, JumpList, Paths, Registry,
+    ReindexReport, Vault,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -146,6 +146,7 @@ pub enum FinderKind {
     Tags,
     Wiki,
     Backlinks,
+    Health,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1464,13 +1465,16 @@ impl App {
         if kind == FinderKind::Backlinks {
             return self.backlink_hits(query);
         }
+        if kind == FinderKind::Health {
+            return self.health_hits();
+        }
         let indexing = self.index_rx.is_some();
         let found = self.index.as_ref().map(|idx| match kind {
             FinderKind::Files => idx.search_files(query),
             FinderKind::Content => idx.search_content(query),
             FinderKind::Tags => idx.search_tags(query),
             FinderKind::Wiki => idx.search_wiki(query),
-            FinderKind::Backlinks => Ok(Vec::new()),
+            FinderKind::Backlinks | FinderKind::Health => Ok(Vec::new()),
         });
         let (label, hits) = match found {
             None => (finder_empty_label(false, indexing, false), Vec::new()),
@@ -1478,6 +1482,54 @@ impl App {
             Some(Err(_)) => (finder_empty_label(true, indexing, true), Vec::new()),
         };
         self.finder_empty = label;
+        hits
+    }
+
+    fn health_hits(&mut self) -> Vec<FileHit> {
+        let Some(vault) = self.vault.clone() else {
+            self.finder_empty = "No vault open";
+            return Vec::new();
+        };
+        let report = match link_health(&vault.root) {
+            Ok(report) => report,
+            Err(_) => {
+                self.finder_empty = "Link health failed";
+                return Vec::new();
+            }
+        };
+        let mut hits = Vec::new();
+        for item in report.unresolved {
+            hits.push(FileHit {
+                path: item.path,
+                title: "unresolved".into(),
+                snippet: Some(format!("line {} · {}", item.line, item.shown)),
+                heading: None,
+                at: None,
+            });
+        }
+        for item in report.ambiguous {
+            hits.push(FileHit {
+                path: item.path,
+                title: "ambiguous".into(),
+                snippet: Some(format!("line {} · {}", item.line, item.shown)),
+                heading: None,
+                at: None,
+            });
+        }
+        for item in report.orphans {
+            hits.push(FileHit {
+                path: item.path.clone(),
+                title: "orphan".into(),
+                snippet: Some(item.path),
+                heading: None,
+                at: None,
+            });
+        }
+        self.finder_empty = if hits.is_empty() {
+            "No link issues"
+        } else {
+            "No matches"
+        };
         hits
     }
 

@@ -106,6 +106,7 @@ pub fn build_help_text(theme: &AppTheme, width: usize) -> Text<'static> {
             ("<Space>sg", "Content search (FTS)"),
             ("<Space>tg", "Tag search"),
             ("<Space>bl", "Backlinks for the open note"),
+            ("Link health", "Unresolved links, ambiguous names, orphans"),
             (
                 "<Space>vv",
                 "Vault picker from any pane (d removes from the list)",

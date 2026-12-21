@@ -3382,7 +3382,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("34 of 34"), "{palette}");
+    assert!(palette.contains("35 of 35"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

@@ -155,6 +155,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "<Space>bl",
     },
     PaletteItem {
+        id: "health",
+        label: "Link health",
+        keys: "",
+    },
+    PaletteItem {
         id: "vault",
         label: "Vault picker",
         keys: "<Space>vv",
@@ -289,6 +294,7 @@ pub enum PaletteAction {
     Content,
     Tags,
     Backlinks,
+    Health,
     Vault,
     Daily,
     JumpBack,
@@ -328,6 +334,7 @@ pub fn palette_action(id: &str) -> PaletteAction {
         "content" => PaletteAction::Content,
         "tags" => PaletteAction::Tags,
         "backlinks" => PaletteAction::Backlinks,
+        "health" => PaletteAction::Health,
         "vault" => PaletteAction::Vault,
         "daily" => PaletteAction::Daily,
         "jump-back" => PaletteAction::JumpBack,

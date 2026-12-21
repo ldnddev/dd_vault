@@ -15,6 +15,7 @@ use dd_vault_core::{
     ReindexReport, ResolvedLink, Session, TreeState, UndoMove, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
     filter_folders, focused_tree_cols, folder_label, is_external_url, launch_default_app, link_at,
+    link_health,
     load_secret_patterns, marked_parts, middle_ellipsis, notes_file_rel, parse_note,
     read_vault_bytes, read_vault_text, remap_moved_path, rename_entry, status, today_ymd,
     trash_entry, tree_title_text, usable_credentials, validate_entry_name, wikilink_new_rel,
@@ -263,6 +264,7 @@ enum FinderKind {
     Tags,
     Wiki,
     Backlinks,
+    Health,
 }
 
 enum Overlay {
@@ -4398,6 +4400,7 @@ impl Shell {
             PaletteAction::Content => self.open_finder(FinderKind::Content),
             PaletteAction::Tags => self.open_finder(FinderKind::Tags),
             PaletteAction::Backlinks => self.open_finder(FinderKind::Backlinks),
+            PaletteAction::Health => self.open_finder(FinderKind::Health),
             PaletteAction::Vault => self.open_vault_picker(),
             PaletteAction::Daily => self.open_daily(),
             PaletteAction::JumpBack => self.jump_back(),
@@ -4460,6 +4463,9 @@ impl Shell {
             .open
             .as_ref()
             .and_then(|open| open.editor.rel.clone());
+        if kind == FinderKind::Health {
+            return self.health_hits();
+        }
         if kind == FinderKind::Backlinks && note_rel.is_none() {
             self.finder_empty = "Open a note to see backlinks";
             return Vec::new();
@@ -4473,6 +4479,7 @@ impl Shell {
                     FinderKind::Content => index.search_content(query),
                     FinderKind::Tags => index.search_tags(query),
                     FinderKind::Wiki => index.search_wiki(query),
+                    FinderKind::Health => Ok(Vec::new()),
                     FinderKind::Backlinks => match note_rel.clone() {
                         Some(rel) => index.backlink_hits(&rel, query),
                         None => Ok(Vec::new()),
@@ -4484,6 +4491,54 @@ impl Shell {
             Some(Err(_)) => (finder_empty_label(true, indexing, true), Vec::new()),
         };
         self.finder_empty = label;
+        hits
+    }
+
+    fn health_hits(&mut self) -> Vec<FileHit> {
+        let Some(root) = self.open.as_ref().map(|open| open.vault.root.clone()) else {
+            self.finder_empty = "No vault open";
+            return Vec::new();
+        };
+        let report = match link_health(&root) {
+            Ok(report) => report,
+            Err(_) => {
+                self.finder_empty = "Link health failed";
+                return Vec::new();
+            }
+        };
+        let mut hits = Vec::new();
+        for item in report.unresolved {
+            hits.push(FileHit {
+                path: item.path,
+                title: "unresolved".into(),
+                snippet: Some(format!("line {} · {}", item.line, item.shown)),
+                heading: None,
+                at: None,
+            });
+        }
+        for item in report.ambiguous {
+            hits.push(FileHit {
+                path: item.path,
+                title: "ambiguous".into(),
+                snippet: Some(format!("line {} · {}", item.line, item.shown)),
+                heading: None,
+                at: None,
+            });
+        }
+        for item in report.orphans {
+            hits.push(FileHit {
+                path: item.path.clone(),
+                title: "orphan".into(),
+                snippet: Some(item.path),
+                heading: None,
+                at: None,
+            });
+        }
+        self.finder_empty = if hits.is_empty() {
+            "No link issues"
+        } else {
+            "No matches"
+        };
         hits
     }
 
@@ -5433,6 +5488,7 @@ impl Shell {
                     FinderKind::Tags => "Tags",
                     FinderKind::Wiki => "Wiki",
                     FinderKind::Backlinks => "Backlinks",
+                    FinderKind::Health => "Link health",
                 };
                 let count = list_count(*selected, hits.len());
                 let lines = if hits.is_empty() {
