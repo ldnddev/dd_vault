@@ -5,6 +5,10 @@ use dd_vault_core::{GraphEdge, GraphNode};
 pub const MIN_DIAMETER: f32 = 18.0;
 pub const MAX_DIAMETER: f32 = 26.0;
 pub const LABEL_LIMIT: usize = 28;
+/// Shortened labels stay at least this long. A full title may be shorter.
+pub const LABEL_MIN: usize = 12;
+/// Resting labels on the fitted graph. Hover, selection, and zoom can show more.
+pub const REST_LABELS: usize = 38;
 pub const LABEL_LINE_H: f32 = 17.0;
 /// DejaVu Sans Mono at the window's 14 px text size. Measured advance is
 /// 1233/2048*14 = 8.4287 px. 8.0 px boxes were too narrow, so labels ran
@@ -194,11 +198,11 @@ pub fn layout_force(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<Point> {
         }
         temp = (temp * 0.985).max(k * 0.01);
     }
-    normalize_span(&mut pos, 820.0);
-    // Open gaps for labels, then restore the window-sized span so fit zoom
-    // stays where the full graph already sat.
-    separate_nodes(&mut pos, 72.0);
-    normalize_span(&mut pos, 820.0);
+    // A 1100x760 window is wider than it is tall. Matching that shape lets
+    // the fit use the width, so zoom stays near 1.18 and nodes keep their size.
+    normalize_window(&mut pos, 800.0, 500.0);
+    separate_nodes(&mut pos, 46.0);
+    normalize_window(&mut pos, 800.0, 500.0);
     pos
 }
 
@@ -230,9 +234,9 @@ fn separate_nodes(pos: &mut [Point], min_dist: f32) {
     }
 }
 
-/// Keep the laid-out graph near window size so fit zoom stays close to 1
-/// and nodes stay near their 18–26 px size.
-fn normalize_span(pos: &mut [Point], target: f32) {
+/// Scale the graph to the window shape so fit zoom stays near the previous
+/// full-graph size and nodes stay near their 18–26 px size.
+fn normalize_window(pos: &mut [Point], target_w: f32, target_h: f32) {
     if pos.len() < 2 {
         return;
     }
@@ -246,13 +250,15 @@ fn normalize_span(pos: &mut [Point], target: f32) {
         max_x = max_x.max(point.x);
         max_y = max_y.max(point.y);
     }
-    let span = (max_x - min_x).max(max_y - min_y).max(1.0);
-    let scale = target / span;
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let scale_x = target_w / span_x;
+    let scale_y = target_h / span_y;
     let cx = (min_x + max_x) / 2.0;
     let cy = (min_y + max_y) / 2.0;
     for point in pos.iter_mut() {
-        point.x = (point.x - cx) * scale;
-        point.y = (point.y - cy) * scale;
+        point.x = (point.x - cx) * scale_x;
+        point.y = (point.y - cy) * scale_y;
     }
 }
 
@@ -297,9 +303,15 @@ pub fn fit_view(points: &[Point], radii: &[f32], width: f32, height: f32) -> (f3
     let margin = FIT_MARGIN.min(width / 6.0).min(height / 6.0);
     let avail_w = (width - margin * 2.0).max(1.0);
     let avail_h = (height - margin * 2.0 - 24.0).max(1.0);
-    let zoom = (avail_w / box_w)
-        .min(avail_h / box_h)
-        .clamp(ZOOM_MIN, FIT_ZOOM_MAX);
+    let natural = (avail_w / box_w).min(avail_h / box_h);
+    // A laid-out graph spans the window, and fit may rise above 1 so nodes
+    // keep the previous on-screen size. A tiny cluster, including one note,
+    // stays at normal node size. Wheel zoom still goes to ZOOM_MAX.
+    let zoom = if box_w < 240.0 && box_h < 240.0 {
+        natural.clamp(ZOOM_MIN, FIT_ZOOM_MAX)
+    } else {
+        natural.clamp(ZOOM_MIN, ZOOM_MAX)
+    };
     let cx = (min_x + max_x) / 2.0;
     let cy = (min_y + max_y) / 2.0;
     let pan_x = width / 2.0 - cx * zoom;
@@ -455,26 +467,61 @@ pub fn place_labels_blocked(
     char_w: f32,
     blocked: &[Rect],
 ) -> Vec<Option<PlacedLabel>> {
+    place_labels_limited(
+        screen,
+        radii,
+        texts,
+        degrees,
+        width,
+        height,
+        char_w,
+        blocked,
+        &[],
+        usize::MAX,
+    )
+}
+
+/// Place readable labels. `limit` caps how many resting labels are drawn.
+/// Mimir and Team workflow are named even when that cap is reached.
+#[allow(clippy::too_many_arguments)]
+pub fn place_labels_limited(
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    degrees: &[usize],
+    width: f32,
+    height: f32,
+    char_w: f32,
+    blocked: &[Rect],
+    edges: &[(f32, f32, f32, f32)],
+    limit: usize,
+) -> Vec<Option<PlacedLabel>> {
     let n = screen.len();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        required_label(&texts[b])
+            .cmp(&required_label(&texts[a]))
+            .then(degrees[b].cmp(&degrees[a]))
+            .then(a.cmp(&b))
+    });
     let mut placed: Vec<Rect> = Vec::new();
     let mut out = vec![None; n];
+    let mut shown = 0usize;
     for &i in &order {
         if texts[i].is_empty() {
             continue;
         }
-        let mut forms = vec![texts[i].clone()];
-        for limit in [18usize, 12] {
-            let shorter = shorten_to(&texts[i], limit);
-            if !forms.iter().any(|form| form == &shorter) {
-                forms.push(shorter);
-            }
+        let required = required_label(&texts[i]);
+        if shown >= limit && !required {
+            continue;
         }
+        let forms = readable_forms(&texts[i]);
         let mut chosen = None;
         'forms: for form in &forms {
             for cand in label_slots(screen[i].x, screen[i].y, radii[i], form, char_w) {
-                if label_blocked(cand, screen, radii, i, &placed, blocked, width, height) {
+                if label_blocked(
+                    cand, screen, radii, i, &placed, blocked, edges, width, height,
+                ) {
                     continue;
                 }
                 chosen = Some(PlacedLabel {
@@ -484,16 +531,14 @@ pub fn place_labels_blocked(
                 break 'forms;
             }
         }
-        // A hub is placed before lower-degree labels, so it can take a farther
-        // slot while that space is still free.
-        if chosen.is_none() && degrees[i] >= 6 {
-            let short = shorten_to(&texts[i], 8);
-            if !forms.iter().any(|form| form == &short) {
-                forms.push(short);
-            }
+        // Nearby slots can be full. A farther slot is fine when the label
+        // stays readable and clear of nodes, other labels, and links.
+        if chosen.is_none() {
             'far: for form in &forms {
                 for cand in label_slots_far(screen[i].x, screen[i].y, radii[i], form, char_w) {
-                    if label_blocked(cand, screen, radii, i, &placed, blocked, width, height) {
+                    if label_blocked(
+                        cand, screen, radii, i, &placed, blocked, edges, width, height,
+                    ) {
                         continue;
                     }
                     chosen = Some(PlacedLabel {
@@ -507,9 +552,30 @@ pub fn place_labels_blocked(
         if let Some(label) = chosen {
             placed.push(label.rect);
             out[i] = Some(label);
+            shown += 1;
         }
     }
     out
+}
+
+fn required_label(text: &str) -> bool {
+    text == "Mimir" || text == "Team workflow"
+}
+
+/// Full label first, then shorter forms that are still readable.
+pub fn readable_forms(text: &str) -> Vec<String> {
+    let mut forms = vec![text.to_string()];
+    let len = text.chars().count();
+    for limit in [18usize, LABEL_MIN] {
+        if len <= limit {
+            continue;
+        }
+        let shorter = shorten_to(text, limit);
+        if shorter.chars().count() >= LABEL_MIN && !forms.iter().any(|form| form == &shorter) {
+            forms.push(shorter);
+        }
+    }
+    forms
 }
 
 pub fn label_slots(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> Vec<Rect> {
@@ -551,7 +617,14 @@ pub fn label_slots_far(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> 
     let mut slots = label_slots(x, y, radius, text, char_w);
     let w = label_width(text, char_w);
     let h = LABEL_LINE_H;
-    for reach in [radius + 16.0, radius + 36.0, radius + 52.0] {
+    for reach in [
+        radius + 16.0,
+        radius + 36.0,
+        radius + 52.0,
+        radius + 76.0,
+        radius + 104.0,
+        radius + 136.0,
+    ] {
         for step in 0..16 {
             let angle = std::f32::consts::TAU * step as f32 / 16.0;
             let dx = angle.cos();
@@ -570,6 +643,7 @@ pub fn label_slots_far(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> 
     slots
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn label_blocked(
     cand: Rect,
     screen: &[Point],
@@ -577,6 +651,7 @@ pub fn label_blocked(
     index: usize,
     placed: &[Rect],
     blocked: &[Rect],
+    edges: &[(f32, f32, f32, f32)],
     width: f32,
     height: f32,
 ) -> bool {
@@ -593,10 +668,65 @@ pub fn label_blocked(
     if blocked.iter().any(|other| rects_overlap(halo, *other, 4.0)) {
         return true;
     }
+    if edges.iter().any(|&(x1, y1, x2, y2)| {
+        segment_hits_rect(
+            x1,
+            y1,
+            x2,
+            y2,
+            Rect {
+                x: halo.x - 3.0,
+                y: halo.y - 3.0,
+                w: halo.w + 6.0,
+                h: halo.h + 6.0,
+            },
+        )
+    }) {
+        return true;
+    }
     screen.iter().enumerate().any(|(j, point)| {
         let extra = if j == index { 1.5 } else { 2.0 };
         circle_hits_rect(point.x, point.y, radii[j] + extra, halo)
     })
+}
+
+/// True when a link segment crosses the label box.
+pub fn segment_hits_rect(x1: f32, y1: f32, x2: f32, y2: f32, rect: Rect) -> bool {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let checks = [
+        (-dx, x1 - rect.x),
+        (dx, rect.x + rect.w - x1),
+        (-dy, y1 - rect.y),
+        (dy, rect.y + rect.h - y1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-6 {
+            if q < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let t = q / p;
+        if p < 0.0 {
+            if t > t1 {
+                return false;
+            }
+            if t > t0 {
+                t0 = t;
+            }
+        } else {
+            if t < t0 {
+                return false;
+            }
+            if t < t1 {
+                t1 = t;
+            }
+        }
+    }
+    t0 <= t1
 }
 
 struct Rng(u64);
