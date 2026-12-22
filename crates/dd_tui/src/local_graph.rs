@@ -145,7 +145,7 @@ pub fn render_lines(
     let right_col = width
         .saturating_sub(34)
         .max(center_x + center.chars().count() + 2);
-    let left_label_w = center_x.saturating_sub(left_col + 4).max(8);
+    let left_label_w = center_x.saturating_sub(left_col + 6).max(8);
     let right_label_w = width.saturating_sub(right_col + 4).max(8);
 
     let left_span = graph.incoming.len().max(1);
@@ -161,30 +161,33 @@ pub fn render_lines(
         );
         write_at(&mut lines, left_col, y, &label);
         let line_start = left_col + label.chars().count() + 1;
-        if line_start < center_x {
+        let spine = center_x.saturating_sub(2);
+        if line_start < spine {
             write_at(
                 &mut lines,
                 line_start,
                 y,
-                &"─".repeat(center_x.saturating_sub(line_start)),
+                &"─".repeat(spine.saturating_sub(line_start)),
             );
         }
         if y != mid_y {
-            write_at(&mut lines, center_x.saturating_sub(1), y, "┤");
+            write_at(&mut lines, spine, y, "┤");
         }
     }
     if !graph.incoming.is_empty() {
         let top = row_for(0, left_span, height, mid_y);
         let bot = row_for(graph.incoming.len() - 1, left_span, height, mid_y);
+        let spine = center_x.saturating_sub(2);
         for y in top..=bot {
-            if lines[y].chars().nth(center_x.saturating_sub(1)) == Some(' ') {
-                write_at(&mut lines, center_x.saturating_sub(1), y, "│");
+            if lines[y].chars().nth(spine) == Some(' ') {
+                write_at(&mut lines, spine, y, "│");
             }
         }
-        write_at(&mut lines, center_x.saturating_sub(1), top, "╭");
-        write_at(&mut lines, center_x.saturating_sub(1), bot, "╰");
-        write_at(&mut lines, center_x.saturating_sub(1), mid_y, "├");
-        write_at(&mut lines, center_x, mid_y, "▶");
+        write_at(&mut lines, spine, top, "╭");
+        write_at(&mut lines, spine, bot, "╰");
+        write_at(&mut lines, spine, mid_y, "├");
+        // Arrow sits on the line to the left of the box. The box keeps both brackets.
+        write_at(&mut lines, center_x.saturating_sub(1), mid_y, "▶");
     }
 
     let right_span = graph.outgoing.len().max(1);
@@ -219,7 +222,8 @@ pub fn render_lines(
         }
         write_at(&mut lines, joint_x, top, "╮");
         write_at(&mut lines, joint_x, bot, "╯");
-        write_at(&mut lines, joint_x, mid_y, "┤");
+        // Centre row leaves the box as a plain line, so the brackets stay matched.
+        write_at(&mut lines, joint_x, mid_y, "─");
     }
 
     let footer = format!(
@@ -308,7 +312,14 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("Links here (2)"), "{text}");
         assert!(text.contains("Links out (2)"), "{text}");
-        assert!(text.contains("Team workflow"), "{text}");
+        assert!(text.contains("[ Team workflow ]"), "{text}");
+        assert!(!text.contains("▶ Team workflow"), "{text}");
+        assert!(text.contains("▶["), "{text}");
+        assert!(
+            text.contains("[ Team workflow ]─") || text.contains("[ Team workflow ]"),
+            "{text}"
+        );
+        assert!(!text.contains("[ Team workflow ]┤"), "{text}");
         assert!(text.contains('◆'), "{text}");
         assert!(text.contains('╭') || text.contains('│'), "{text}");
         assert!(text.contains(">"), "{text}");
