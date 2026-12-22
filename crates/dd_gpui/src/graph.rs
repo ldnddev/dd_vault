@@ -6,8 +6,8 @@
 use dd_vault_core::{GraphEdge, NoteGraph};
 
 use crate::graph_layout::{
-    CHAR_W, Point, degrees, fit_view, layout_force, node_radius, place_labels_measured,
-    shorten_label,
+    CHAR_W, Point, ZOOM_MAX, ZOOM_MIN, degrees, fit_view, label_blocked, label_slots,
+    label_slots_far, layout_force, node_radius, place_labels_blocked, shorten_label,
 };
 
 /// One link, already in screen pixels, from the center of one node to another.
@@ -284,7 +284,7 @@ impl GraphBoard {
     /// Zoom around a screen point. The world point under that pixel stays put.
     pub fn zoom_at(&mut self, factor: f32, sx: f32, sy: f32) {
         let (world_x, world_y) = self.screen_to_world(sx, sy);
-        self.zoom = (self.zoom * factor).clamp(0.05, 4.0);
+        self.zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
         self.view_locked = true;
         self.pan_x = sx - world_x * self.zoom;
         self.pan_y = sy - world_y * self.zoom;
@@ -350,7 +350,13 @@ impl GraphBoard {
             .map(|node| shorten_label(&node.title))
             .collect();
         let degs: Vec<usize> = self.nodes.iter().map(|node| node.degree).collect();
-        let mut labels = place_labels_measured(
+        let focus = self.focus_path().map(str::to_string);
+        let blocked = focus
+            .as_ref()
+            .map(|path| self.hover_panel_rect(path))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let placed = place_labels_blocked(
             &screen,
             &radii,
             &shorts,
@@ -358,8 +364,16 @@ impl GraphBoard {
             self.view_w,
             self.view_h,
             self.char_w,
+            &blocked,
         );
-        let focus = self.focus_path().map(str::to_string);
+        let mut labels: Vec<Option<crate::graph_layout::Rect>> = placed
+            .iter()
+            .map(|label| label.as_ref().map(|label| label.rect))
+            .collect();
+        let mut label_texts: Vec<Option<String>> = placed
+            .iter()
+            .map(|label| label.as_ref().map(|label| label.text.clone()))
+            .collect();
         let near: std::collections::HashSet<String> = focus
             .as_ref()
             .map(|path| {
@@ -370,7 +384,14 @@ impl GraphBoard {
             })
             .unwrap_or_default();
         if let Some(path) = focus.as_deref() {
-            self.reveal_focus_labels(path, &screen, &radii, &mut labels);
+            self.reveal_focus_labels(
+                path,
+                &screen,
+                &radii,
+                &blocked,
+                &mut labels,
+                &mut label_texts,
+            );
         }
         let nodes: Vec<PaintedNode> = self
             .nodes
@@ -380,11 +401,9 @@ impl GraphBoard {
                 let hot = focus.as_deref() == Some(node.path.as_str()) || near.contains(&node.path);
                 let dim = focus.is_some() && !hot;
                 let label = labels[index].map(|rect| PaintedLabel {
-                    text: if focus.as_deref() == Some(node.path.as_str()) {
-                        node.title.clone()
-                    } else {
-                        shorts[index].clone()
-                    },
+                    text: label_texts[index]
+                        .clone()
+                        .unwrap_or_else(|| shorts[index].clone()),
                     x: rect.x,
                     y: rect.y,
                     w: rect.w,
@@ -433,12 +452,26 @@ impl GraphBoard {
         }
     }
 
+    fn hover_panel_rect(&self, path: &str) -> crate::graph_layout::Rect {
+        let links = self.neighbors(path).len();
+        let rows = 1 + links.min(8) + usize::from(links > 8);
+        let h = 12.0 + rows as f32 * 18.0;
+        crate::graph_layout::Rect {
+            x: (self.view_w - 12.0 - 220.0).max(0.0),
+            y: 36.0,
+            w: 220.0,
+            h,
+        }
+    }
+
     fn reveal_focus_labels(
         &self,
         path: &str,
         screen: &[Point],
         radii: &[f32],
+        blocked: &[crate::graph_layout::Rect],
         labels: &mut [Option<crate::graph_layout::Rect>],
+        label_texts: &mut [Option<String>],
     ) {
         let Some(focus_index) = self.nodes.iter().position(|node| node.path == path) else {
             return;
@@ -451,49 +484,55 @@ impl GraphBoard {
         }
         for index in &order {
             labels[*index] = None;
+            label_texts[*index] = None;
         }
         let mut occupied: Vec<crate::graph_layout::Rect> =
             labels.iter().flatten().copied().collect();
         for index in order {
             let short = shorten_label(&self.nodes[index].title);
             let shown = if index == focus_index {
-                self.nodes[index].title.as_str()
+                self.nodes[index].title.clone()
             } else {
-                short.as_str()
+                short
             };
-            for cand in crate::graph_layout::label_candidates_with_width(
-                screen[index].x,
-                screen[index].y,
-                radii[index],
-                shown,
-                self.char_w,
-            ) {
-                if self.view_w > 1.0
-                    && self.view_h > 1.0
-                    && !crate::graph_layout::label_fits_view(cand, self.view_w, self.view_h)
-                {
-                    continue;
+            let mut forms = vec![shown.clone()];
+            let shorter = shorten_label(&shown);
+            if shorter != shown {
+                forms.push(shorter);
+            }
+            'forms: for form in forms {
+                let mut slots = label_slots(
+                    screen[index].x,
+                    screen[index].y,
+                    radii[index],
+                    &form,
+                    self.char_w,
+                );
+                slots.extend(label_slots_far(
+                    screen[index].x,
+                    screen[index].y,
+                    radii[index],
+                    &form,
+                    self.char_w,
+                ));
+                for cand in slots {
+                    if label_blocked(
+                        cand,
+                        screen,
+                        radii,
+                        index,
+                        &occupied,
+                        blocked,
+                        self.view_w,
+                        self.view_h,
+                    ) {
+                        continue;
+                    }
+                    labels[index] = Some(cand);
+                    label_texts[index] = Some(form);
+                    occupied.push(cand);
+                    break 'forms;
                 }
-                if occupied
-                    .iter()
-                    .any(|other| crate::graph_layout::rects_overlap(cand, *other, 4.0))
-                {
-                    continue;
-                }
-                if screen.iter().enumerate().any(|(j, point)| {
-                    j != index
-                        && crate::graph_layout::circle_hits_rect(
-                            point.x,
-                            point.y,
-                            radii[j] + 3.0,
-                            cand,
-                        )
-                }) {
-                    continue;
-                }
-                labels[index] = Some(cand);
-                occupied.push(cand);
-                break;
             }
         }
     }
@@ -596,6 +635,19 @@ mod tests {
         board.zoom_at(2.0, x, y);
         assert!((board.zoom - 2.0).abs() < 0.001);
         assert_eq!(board.node_at(x, y), Some(path.as_str()));
+    }
+
+    #[test]
+    fn wheel_zoom_can_still_enlarge_past_the_fit_cap() {
+        let mut board = GraphBoard::from_graph(&sample(1));
+        board.fit_to(1100.0, 760.0);
+        assert!(board.zoom <= 1.0, "{}", board.zoom);
+        let before = board.nodes[0].radius * board.zoom;
+        board.zoom_at(2.0, 550.0, 380.0);
+        assert!(board.zoom > 1.0, "{}", board.zoom);
+        assert!(board.nodes[0].radius * board.zoom > before);
+        board.zoom_at(8.0, 550.0, 380.0);
+        assert!((board.zoom - 4.0).abs() < 0.001, "{}", board.zoom);
     }
 
     fn linked() -> NoteGraph {
@@ -770,9 +822,6 @@ mod tests {
                 node.path
             );
             for other in &paint.nodes {
-                if other.path == node.path {
-                    continue;
-                }
                 assert!(
                     !crate::graph_layout::circle_hits_rect(other.x, other.y, other.radius, rect),
                     "{} runs across {}",
@@ -844,6 +893,31 @@ mod tests {
             board.fit_to(1100.0, 760.0);
             assert_eq!(board.nodes.len(), filtered.nodes.len());
             assert!(board.nodes.iter().all(|node| node.x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn hover_labels_stay_clear_of_the_side_panel() {
+        let mut board = GraphBoard::from_graph(&sample(12));
+        board.fit_to(1100.0, 760.0);
+        board.hover = Some(board.nodes[0].path.clone());
+        let paint = board.paint("");
+        let panel = board.hover_panel_rect(&board.nodes[0].path);
+        for node in &paint.nodes {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let rect = crate::graph_layout::Rect {
+                x: label.x,
+                y: label.y,
+                w: label.w,
+                h: label.h,
+            };
+            assert!(
+                !crate::graph_layout::rects_overlap(rect, panel, 0.0),
+                "{} sits under the hover panel",
+                label.text
+            );
         }
     }
 }
