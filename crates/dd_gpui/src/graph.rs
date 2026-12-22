@@ -3,9 +3,11 @@
 //! Drawing lives in the shell. This module is the part that can be tested
 //! without a window.
 
-use dd_vault_core::{GraphEdge, GraphNode, NoteGraph};
+use dd_vault_core::{GraphEdge, NoteGraph};
 
-pub const NODE_RADIUS: f32 = 18.0;
+use crate::graph_layout::{
+    Point, degrees, fit_view, layout_force, node_radius, place_labels, shorten_label,
+};
 
 /// One link, already in screen pixels, from the center of one node to another.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,16 +16,40 @@ pub struct GraphSegment {
     pub y1: f32,
     pub x2: f32,
     pub y2: f32,
+    pub hot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedLabel {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedNode {
+    pub path: String,
+    pub title: String,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub label: Option<PaintedLabel>,
+    pub dim: bool,
+    pub hot: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct GraphPaint {
-    pub nodes: Vec<(String, String, f32, f32)>,
+    pub nodes: Vec<PaintedNode>,
     /// Lines for links whose both ends are among the painted nodes.
     pub edges: Vec<GraphSegment>,
     pub zoom: f32,
     pub empty: bool,
     pub caption: String,
+    pub panel_title: Option<String>,
+    pub panel_links: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,9 +117,10 @@ pub fn apply_filter(graph: &NoteGraph, filter: &GraphFilter) -> NoteGraph {
     }
     if !filter.tag.is_empty() {
         keep.retain(|path| {
-            graph.nodes.iter().any(|node| {
-                node.path == *path && node.tags.iter().any(|tag| tag == &filter.tag)
-            })
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.path == *path && node.tags.iter().any(|tag| tag == &filter.tag))
         });
     }
     NoteGraph {
@@ -153,8 +180,11 @@ pub fn cycle_choice(current: &str, choices: &[String]) -> String {
 pub struct PlacedNode {
     pub path: String,
     pub title: String,
+    pub folder: String,
     pub x: f32,
     pub y: f32,
+    pub radius: f32,
+    pub degree: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,28 +194,78 @@ pub struct GraphBoard {
     pub pan_x: f32,
     pub pan_y: f32,
     pub zoom: f32,
+    pub view_w: f32,
+    pub view_h: f32,
+    pub needs_fit: bool,
+    pub hover: Option<String>,
+    pub selected: Option<String>,
 }
 
 impl GraphBoard {
     pub fn from_graph(graph: &NoteGraph) -> Self {
-        let count = graph.nodes.len();
-        let radius = if count <= 1 {
-            0.0
-        } else {
-            80.0 + (count as f32).sqrt() * 36.0
-        };
+        let deg = degrees(&graph.nodes, &graph.edges);
+        let placed = layout_force(&graph.nodes, &graph.edges);
         let nodes = graph
             .nodes
             .iter()
             .enumerate()
-            .map(|(index, node)| place_node(node, index, count, radius))
+            .map(|(index, node)| PlacedNode {
+                path: node.path.clone(),
+                title: if node.title.is_empty() {
+                    node.path.clone()
+                } else {
+                    node.title.clone()
+                },
+                folder: node.folder.clone(),
+                x: placed.get(index).map(|p| p.x).unwrap_or(0.0),
+                y: placed.get(index).map(|p| p.y).unwrap_or(0.0),
+                radius: node_radius(deg[index]),
+                degree: deg[index],
+            })
             .collect();
         Self {
             nodes,
             edges: graph.edges.clone(),
-            pan_x: 480.0,
-            pan_y: 300.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
             zoom: 1.0,
+            view_w: 0.0,
+            view_h: 0.0,
+            needs_fit: true,
+            hover: None,
+            selected: None,
+        }
+    }
+
+    pub fn fit_to(&mut self, width: f32, height: f32) {
+        self.view_w = width;
+        self.view_h = height;
+        let points: Vec<Point> = self
+            .nodes
+            .iter()
+            .map(|node| Point {
+                x: node.x,
+                y: node.y,
+            })
+            .collect();
+        let radii: Vec<f32> = self.nodes.iter().map(|node| node.radius).collect();
+        let (pan_x, pan_y, zoom) = fit_view(&points, &radii, width, height);
+        self.pan_x = pan_x;
+        self.pan_y = pan_y;
+        self.zoom = zoom;
+        self.needs_fit = false;
+    }
+
+    pub fn ensure_fit(&mut self, width: f32, height: f32) {
+        if width <= 1.0 || height <= 1.0 {
+            return;
+        }
+        let size_changed = (self.view_w - width).abs() > 1.0 || (self.view_h - height).abs() > 1.0;
+        if self.needs_fit || (self.view_w <= 1.0 && size_changed) {
+            self.fit_to(width, height);
+        } else {
+            self.view_w = width;
+            self.view_h = height;
         }
     }
 
@@ -203,10 +283,7 @@ impl GraphBoard {
     }
 
     pub fn screen_to_world(&self, sx: f32, sy: f32) -> (f32, f32) {
-        (
-            (sx - self.pan_x) / self.zoom,
-            (sy - self.pan_y) / self.zoom,
-        )
+        ((sx - self.pan_x) / self.zoom, (sy - self.pan_y) / self.zoom)
     }
 
     pub fn world_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
@@ -214,10 +291,10 @@ impl GraphBoard {
     }
 
     pub fn node_at(&self, sx: f32, sy: f32) -> Option<&str> {
-        let radius = NODE_RADIUS * self.zoom;
         let mut best: Option<(f32, usize)> = None;
         for (index, node) in self.nodes.iter().enumerate() {
             let (x, y) = self.world_to_screen(node.x, node.y);
+            let radius = node.radius * self.zoom;
             let distance = (x - sx).hypot(y - sy);
             if distance <= radius && best.is_none_or(|(so_far, _)| distance < so_far) {
                 best = Some((distance, index));
@@ -226,18 +303,184 @@ impl GraphBoard {
         best.map(|(_, index)| self.nodes[index].path.as_str())
     }
 
+    pub fn neighbors(&self, path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for edge in &self.edges {
+            if edge.src == path && !out.iter().any(|item| item == &edge.dst) {
+                out.push(edge.dst.clone());
+            } else if edge.dst == path && !out.iter().any(|item| item == &edge.src) {
+                out.push(edge.src.clone());
+            }
+        }
+        out
+    }
+
+    fn focus_path(&self) -> Option<&str> {
+        self.hover
+            .as_deref()
+            .or(self.selected.as_deref())
+            .filter(|path| self.nodes.iter().any(|node| node.path == *path))
+    }
+
     pub fn paint(&self, caption: &str) -> GraphPaint {
-        let nodes: Vec<(String, String, f32, f32)> = self
-            .screen_nodes()
-            .into_iter()
-            .map(|(path, title, x, y)| (path.to_string(), title.to_string(), x, y))
+        let screen: Vec<Point> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let (x, y) = self.world_to_screen(node.x, node.y);
+                Point { x, y }
+            })
             .collect();
+        let radii: Vec<f32> = self
+            .nodes
+            .iter()
+            .map(|node| node.radius * self.zoom)
+            .collect();
+        let shorts: Vec<String> = self
+            .nodes
+            .iter()
+            .map(|node| shorten_label(&node.title))
+            .collect();
+        let degs: Vec<usize> = self.nodes.iter().map(|node| node.degree).collect();
+        let mut labels = place_labels(&screen, &radii, &shorts, &degs, self.view_w, self.view_h);
+        let focus = self.focus_path().map(str::to_string);
+        let near: std::collections::HashSet<String> = focus
+            .as_ref()
+            .map(|path| {
+                let mut set: std::collections::HashSet<String> =
+                    self.neighbors(path).into_iter().collect();
+                set.insert(path.clone());
+                set
+            })
+            .unwrap_or_default();
+        if let Some(path) = focus.as_deref() {
+            self.reveal_focus_labels(path, &screen, &radii, &mut labels);
+        }
+        let nodes: Vec<PaintedNode> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let hot = focus.as_deref() == Some(node.path.as_str()) || near.contains(&node.path);
+                let dim = focus.is_some() && !hot;
+                let label = labels[index].map(|rect| PaintedLabel {
+                    text: if focus.as_deref() == Some(node.path.as_str()) {
+                        node.title.clone()
+                    } else {
+                        shorts[index].clone()
+                    },
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                });
+                PaintedNode {
+                    path: node.path.clone(),
+                    title: node.title.clone(),
+                    x: screen[index].x,
+                    y: screen[index].y,
+                    radius: radii[index],
+                    label,
+                    dim,
+                    hot,
+                }
+            })
+            .collect();
+        let panel_links = focus
+            .as_ref()
+            .map(|path| {
+                self.neighbors(path)
+                    .into_iter()
+                    .filter_map(|near_path| {
+                        self.nodes
+                            .iter()
+                            .find(|node| node.path == near_path)
+                            .map(|node| (node.path.clone(), node.title.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let panel_title = focus.as_ref().and_then(|path| {
+            self.nodes
+                .iter()
+                .find(|node| node.path == *path)
+                .map(|node| node.title.clone())
+        });
         GraphPaint {
-            edges: screen_edges(&self.edges, &nodes),
+            edges: screen_edges(&self.edges, &nodes, focus.as_deref()),
             nodes,
             zoom: self.zoom,
             empty: self.nodes.is_empty(),
             caption: caption.to_string(),
+            panel_title,
+            panel_links,
+        }
+    }
+
+    fn reveal_focus_labels(
+        &self,
+        path: &str,
+        screen: &[Point],
+        radii: &[f32],
+        labels: &mut [Option<crate::graph_layout::Rect>],
+    ) {
+        let Some(focus_index) = self.nodes.iter().position(|node| node.path == path) else {
+            return;
+        };
+        let mut order = vec![focus_index];
+        for neighbor in self.neighbors(path) {
+            if let Some(index) = self.nodes.iter().position(|node| node.path == neighbor) {
+                order.push(index);
+            }
+        }
+        for index in &order {
+            labels[*index] = None;
+        }
+        let mut occupied: Vec<crate::graph_layout::Rect> =
+            labels.iter().flatten().copied().collect();
+        for index in order {
+            let short = shorten_label(&self.nodes[index].title);
+            let shown = if index == focus_index {
+                self.nodes[index].title.as_str()
+            } else {
+                short.as_str()
+            };
+            for cand in crate::graph_layout::label_candidates(
+                screen[index].x,
+                screen[index].y,
+                radii[index],
+                shown,
+            ) {
+                if self.view_w > 1.0
+                    && self.view_h > 1.0
+                    && (cand.x < 4.0
+                        || cand.y < 4.0
+                        || cand.right() > self.view_w - 4.0
+                        || cand.bottom() > self.view_h - 4.0)
+                {
+                    continue;
+                }
+                if occupied
+                    .iter()
+                    .any(|other| crate::graph_layout::rects_overlap(cand, *other, 3.0))
+                {
+                    continue;
+                }
+                if screen.iter().enumerate().any(|(j, point)| {
+                    j != index
+                        && crate::graph_layout::circle_hits_rect(
+                            point.x,
+                            point.y,
+                            radii[j] + 2.0,
+                            cand,
+                        )
+                }) {
+                    continue;
+                }
+                labels[index] = Some(cand);
+                occupied.push(cand);
+                break;
+            }
         }
     }
 
@@ -252,39 +495,36 @@ impl GraphBoard {
     }
 }
 
-fn screen_edges(edges: &[GraphEdge], nodes: &[(String, String, f32, f32)]) -> Vec<GraphSegment> {
+fn screen_edges(
+    edges: &[GraphEdge],
+    nodes: &[PaintedNode],
+    focus: Option<&str>,
+) -> Vec<GraphSegment> {
     let mut at = std::collections::HashMap::new();
-    for (path, _, x, y) in nodes {
-        at.insert(path.as_str(), (*x, *y));
+    for node in nodes {
+        at.insert(node.path.as_str(), (node.x, node.y));
     }
     edges
         .iter()
         .filter_map(|edge| {
             let (x1, y1) = *at.get(edge.src.as_str())?;
             let (x2, y2) = *at.get(edge.dst.as_str())?;
-            Some(GraphSegment { x1, y1, x2, y2 })
+            let hot = focus.is_some_and(|path| edge.src == path || edge.dst == path);
+            Some(GraphSegment {
+                x1,
+                y1,
+                x2,
+                y2,
+                hot,
+            })
         })
         .collect()
-}
-
-fn place_node(node: &GraphNode, index: usize, count: usize, radius: f32) -> PlacedNode {
-    let (x, y) = if count <= 1 {
-        (0.0, 0.0)
-    } else {
-        let angle = index as f32 / count as f32 * std::f32::consts::TAU;
-        (angle.cos() * radius, angle.sin() * radius)
-    };
-    PlacedNode {
-        path: node.path.clone(),
-        title: node.title.clone(),
-        x,
-        y,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dd_vault_core::GraphNode;
 
     fn sample(count: usize) -> NoteGraph {
         NoteGraph {
@@ -305,8 +545,14 @@ mod tests {
         let board = GraphBoard::from_graph(&sample(56));
         assert_eq!(board.nodes.len(), 56);
         assert_eq!(board.screen_nodes().len(), 56);
-        assert!(board.nodes.iter().all(|node| node.x.is_finite() && node.y.is_finite()));
-        let paths: std::collections::HashSet<_> = board.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert!(
+            board
+                .nodes
+                .iter()
+                .all(|node| node.x.is_finite() && node.y.is_finite())
+        );
+        let paths: std::collections::HashSet<_> =
+            board.nodes.iter().map(|node| node.path.as_str()).collect();
         assert_eq!(paths.len(), 56);
         let empty = GraphBoard::from_graph(&sample(0));
         assert!(empty.nodes.is_empty());
@@ -319,8 +565,9 @@ mod tests {
         let mut board = GraphBoard::from_graph(&sample(3));
         let (path, _, x, y) = board.screen_nodes()[0];
         let path = path.to_string();
+        let radius = board.nodes[0].radius;
         assert_eq!(board.node_at(x, y), Some(path.as_str()));
-        assert!(board.node_at(x + NODE_RADIUS + 4.0, y).is_none());
+        assert!(board.node_at(x + radius + 4.0, y).is_none());
         board.pan(50.0, -20.0);
         assert!(board.node_at(x, y).is_none());
         assert_eq!(board.node_at(x + 50.0, y - 20.0), Some(path.as_str()));
@@ -358,13 +605,11 @@ mod tests {
                     tags: vec!["dd-airraid".into(), "alpha".into()],
                 },
             ],
-            edges: vec![
-                GraphEdge {
-                    src: "notes/a.md".into(),
-                    dst: "projects/b.md".into(),
-                    count: 1,
-                },
-            ],
+            edges: vec![GraphEdge {
+                src: "notes/a.md".into(),
+                dst: "projects/b.md".into(),
+                count: 1,
+            }],
         }
     }
 
@@ -414,10 +659,7 @@ mod tests {
         let board = GraphBoard::from_graph(&none);
         assert!(board.nodes.is_empty());
         assert!(board.node_at(10.0, 10.0).is_none());
-        assert_eq!(
-            cycle_choice("", &folder_choices(&graph)),
-            "notes"
-        );
+        assert_eq!(cycle_choice("", &folder_choices(&graph)), "notes");
         assert_eq!(cycle_choice("notes", &folder_choices(&graph)), "projects");
         assert_eq!(cycle_choice("projects", &folder_choices(&graph)), "");
     }
@@ -437,7 +679,7 @@ mod tests {
         let centers: std::collections::HashMap<_, _> = paint
             .nodes
             .iter()
-            .map(|(path, _, x, y)| (path.as_str(), (*x, *y)))
+            .map(|node| (node.path.as_str(), (node.x, node.y)))
             .collect();
         assert!(segment_matches(
             &paint.edges[0],
@@ -450,7 +692,7 @@ mod tests {
         let moved_centers: std::collections::HashMap<_, _> = moved
             .nodes
             .iter()
-            .map(|(path, _, x, y)| (path.as_str(), (*x, *y)))
+            .map(|node| (node.path.as_str(), (node.x, node.y)))
             .collect();
         assert!(segment_matches(
             &moved.edges[0],
@@ -466,10 +708,74 @@ mod tests {
         );
         let hidden = GraphBoard::from_graph(&only_alpha).paint("");
         assert!(hidden.edges.is_empty(), "{:?}", hidden.edges);
-        assert!(hidden.nodes.iter().all(|node| node.0 != "projects/b.md"));
+        assert!(hidden.nodes.iter().all(|node| node.path != "projects/b.md"));
         let empty = GraphBoard::from_graph(&sample(0)).paint("");
         assert!(empty.empty);
         assert!(empty.nodes.is_empty());
         assert!(empty.edges.is_empty());
+    }
+
+    #[test]
+    fn fit_on_open_puts_nodes_in_the_window() {
+        let mut board = GraphBoard::from_graph(&sample(12));
+        board.fit_to(1100.0, 760.0);
+        assert!(!board.needs_fit);
+        for node in board.paint("").nodes {
+            assert!(node.x - node.radius >= 0.0, "{}", node.path);
+            assert!(node.y - node.radius >= 0.0, "{}", node.path);
+            assert!(node.x + node.radius <= 1100.0, "{}", node.path);
+            assert!(node.y + node.radius <= 760.0, "{}", node.path);
+        }
+    }
+
+    #[test]
+    fn hover_lists_linked_notes_and_keeps_the_full_title() {
+        let mut board = GraphBoard::from_graph(&linked());
+        board.fit_to(800.0, 560.0);
+        board.hover = Some("notes/a.md".into());
+        let paint = board.paint("");
+        assert_eq!(paint.panel_title.as_deref(), Some("A"));
+        assert_eq!(paint.panel_links.len(), 1);
+        assert_eq!(paint.panel_links[0].0, "projects/b.md");
+        let focus = paint
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/a.md")
+            .unwrap();
+        assert!(focus.hot);
+        assert!(!focus.dim);
+        let other = paint
+            .nodes
+            .iter()
+            .find(|node| node.path == "projects/c.md")
+            .unwrap();
+        assert!(other.dim);
+        assert!(paint.edges.iter().any(|edge| edge.hot));
+    }
+
+    #[test]
+    fn local_folder_and_tag_filters_still_layout_after_a_change() {
+        let graph = linked();
+        for filter in [
+            GraphFilter {
+                local: true,
+                anchor: "notes/a.md".into(),
+                ..GraphFilter::default()
+            },
+            GraphFilter {
+                folder: "projects".into(),
+                ..GraphFilter::default()
+            },
+            GraphFilter {
+                tag: "alpha".into(),
+                ..GraphFilter::default()
+            },
+        ] {
+            let filtered = apply_filter(&graph, &filter);
+            let mut board = GraphBoard::from_graph(&filtered);
+            board.fit_to(1100.0, 760.0);
+            assert_eq!(board.nodes.len(), filtered.nodes.len());
+            assert!(board.nodes.iter().all(|node| node.x.is_finite()));
+        }
     }
 }

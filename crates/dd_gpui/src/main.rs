@@ -6,8 +6,9 @@ mod colors;
 mod commands;
 mod editor_view;
 mod fonts;
-mod graph;
 mod git_ui;
+mod graph;
+mod graph_layout;
 mod highlight;
 mod keys;
 mod paste;
@@ -75,7 +76,9 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     if cli.reindex || cli.check.is_some() {
         if cli.command.is_some() || (cli.reindex && cli.check.is_some()) {
-            anyhow::bail!("--reindex and --check cannot be combined with each other or a subcommand");
+            anyhow::bail!(
+                "--reindex and --check cannot be combined with each other or a subcommand"
+            );
         }
     }
     if cli.reindex {

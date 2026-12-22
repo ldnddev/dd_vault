@@ -1,0 +1,537 @@
+//! Force-directed placement, label shortening, collision-free labels, and fit.
+
+use dd_vault_core::{GraphEdge, GraphNode};
+
+pub const MIN_DIAMETER: f32 = 18.0;
+pub const MAX_DIAMETER: f32 = 26.0;
+pub const LABEL_LIMIT: usize = 28;
+pub const LABEL_LINE_H: f32 = 17.0;
+pub const CHAR_W: f32 = 8.0;
+pub const LAYOUT_K: f32 = 70.0;
+pub const GROUP_PULL: f32 = 0.3;
+pub const LAYOUT_ITERS: usize = 600;
+pub const FIT_MARGIN: f32 = 56.0;
+pub const ZOOM_MIN: f32 = 0.25;
+pub const ZOOM_MAX: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+}
+
+pub fn node_diameter(degree: usize) -> f32 {
+    (MIN_DIAMETER + (degree as f32).sqrt() * 1.6).clamp(MIN_DIAMETER, MAX_DIAMETER)
+}
+
+pub fn node_radius(degree: usize) -> f32 {
+    node_diameter(degree) / 2.0
+}
+
+pub fn shorten_label(title: &str) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= LABEL_LIMIT {
+        return title.to_string();
+    }
+    let mut cut: String = chars[..LABEL_LIMIT - 1].iter().collect();
+    while cut.ends_with(' ') {
+        cut.pop();
+    }
+    cut.push('…');
+    cut
+}
+
+pub fn folder_group(folder: &str) -> String {
+    if folder.is_empty() {
+        return "(root)".into();
+    }
+    let mut parts = folder.split('/');
+    let first = parts.next().unwrap_or("");
+    if first == "projects"
+        && let Some(project) = parts.next()
+    {
+        return format!("projects/{project}");
+    }
+    first.to_string()
+}
+
+pub fn degrees(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<usize> {
+    let mut deg = vec![0usize; nodes.len()];
+    let index: std::collections::HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.path.as_str(), i))
+        .collect();
+    for edge in edges {
+        if let (Some(&a), Some(&b)) = (index.get(edge.src.as_str()), index.get(edge.dst.as_str()))
+            && a != b
+        {
+            deg[a] += 1;
+            deg[b] += 1;
+        }
+    }
+    deg
+}
+
+/// Deterministic Fruchterman-Reingold layout with a light pull toward folder groups.
+pub fn layout_force(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<Point> {
+    let n = nodes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![Point { x: 0.0, y: 0.0 }];
+    }
+    let groups: Vec<String> = nodes
+        .iter()
+        .map(|node| folder_group(&node.folder))
+        .collect();
+    let mut unique = groups.clone();
+    unique.sort();
+    unique.dedup();
+    unique.sort_by(|a, b| {
+        a.starts_with("projects/")
+            .cmp(&b.starts_with("projects/"))
+            .then(a.cmp(b))
+    });
+    let group_index: Vec<usize> = groups
+        .iter()
+        .map(|group| unique.iter().position(|item| item == group).unwrap_or(0))
+        .collect();
+    let mut rng = Rng::new(1);
+    let mut pos = init_groups(n, &group_index, unique.len(), &mut rng);
+    let index: std::collections::HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.path.as_str(), i))
+        .collect();
+    let pairs: Vec<(usize, usize)> = edges
+        .iter()
+        .filter_map(|edge| {
+            let a = *index.get(edge.src.as_str())?;
+            let b = *index.get(edge.dst.as_str())?;
+            (a != b).then_some((a, b))
+        })
+        .collect();
+    let k = LAYOUT_K;
+    let mut temp = k * 1.2;
+    for _ in 0..LAYOUT_ITERS {
+        let mut disp = vec![Point { x: 0.0, y: 0.0 }; n];
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let dx = pos[i].x - pos[j].x;
+                let dy = pos[i].y - pos[j].y;
+                let dist = (dx * dx + dy * dy).sqrt() + 1e-6;
+                let force = (k * k) / dist;
+                disp[i].x += dx / dist * force;
+                disp[i].y += dy / dist * force;
+            }
+        }
+        for &(a, b) in &pairs {
+            let dx = pos[a].x - pos[b].x;
+            let dy = pos[a].y - pos[b].y;
+            let dist = (dx * dx + dy * dy).sqrt() + 1e-6;
+            let force = dist * dist / k;
+            disp[a].x -= dx / dist * force;
+            disp[a].y -= dy / dist * force;
+            disp[b].x += dx / dist * force;
+            disp[b].y += dy / dist * force;
+        }
+        for g in 0..unique.len() {
+            let members: Vec<usize> = (0..n).filter(|&i| group_index[i] == g).collect();
+            if members.is_empty() {
+                continue;
+            }
+            let cx = members.iter().map(|&i| pos[i].x).sum::<f32>() / members.len() as f32;
+            let cy = members.iter().map(|&i| pos[i].y).sum::<f32>() / members.len() as f32;
+            for i in members {
+                disp[i].x += (cx - pos[i].x) * GROUP_PULL;
+                disp[i].y += (cy - pos[i].y) * GROUP_PULL;
+            }
+        }
+        for i in 0..n {
+            disp[i].x -= pos[i].x * 0.01;
+            disp[i].y -= pos[i].y * 0.01;
+            let len = (disp[i].x * disp[i].x + disp[i].y * disp[i].y).sqrt() + 1e-9;
+            let step = len.min(temp);
+            pos[i].x += disp[i].x / len * step;
+            pos[i].y += disp[i].y / len * step;
+        }
+        temp = (temp * 0.985).max(k * 0.01);
+    }
+    pos
+}
+
+fn init_groups(n: usize, group_index: &[usize], group_count: usize, rng: &mut Rng) -> Vec<Point> {
+    let mut pos = vec![Point { x: 0.0, y: 0.0 }; n];
+    let group_count = group_count.max(1);
+    for g in 0..group_count {
+        let angle = 2.0 * std::f32::consts::PI * g as f32 / group_count as f32;
+        let cx = angle.cos() * 600.0;
+        let cy = angle.sin() * 600.0;
+        let members: Vec<usize> = (0..n).filter(|&i| group_index[i] == g).collect();
+        let count = members.len().max(1);
+        let ring = 40.0 + 12.0 * count as f32;
+        for (j, i) in members.into_iter().enumerate() {
+            let a = 2.0 * std::f32::consts::PI * j as f32 / count as f32;
+            pos[i] = Point {
+                x: cx + a.cos() * ring + rng.signed(3.0),
+                y: cy + a.sin() * ring + rng.signed(3.0),
+            };
+        }
+    }
+    pos
+}
+
+/// Scale and centre so every node sits inside the window with a margin.
+pub fn fit_view(points: &[Point], radii: &[f32], width: f32, height: f32) -> (f32, f32, f32) {
+    if points.is_empty() || width <= 1.0 || height <= 1.0 {
+        return (width / 2.0, height / 2.0, 1.0);
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (point, radius) in points.iter().zip(radii.iter()) {
+        min_x = min_x.min(point.x - radius);
+        min_y = min_y.min(point.y - radius);
+        max_x = max_x.max(point.x + radius);
+        max_y = max_y.max(point.y + radius);
+    }
+    let box_w = (max_x - min_x).max(1.0);
+    let box_h = (max_y - min_y).max(1.0);
+    let margin = FIT_MARGIN.min(width / 6.0).min(height / 6.0);
+    let avail_w = (width - margin * 2.0).max(1.0);
+    let avail_h = (height - margin * 2.0 - 24.0).max(1.0);
+    let zoom = (avail_w / box_w)
+        .min(avail_h / box_h)
+        .clamp(ZOOM_MIN, ZOOM_MAX);
+    let cx = (min_x + max_x) / 2.0;
+    let cy = (min_y + max_y) / 2.0;
+    let pan_x = width / 2.0 - cx * zoom;
+    let pan_y = height / 2.0 - cy * zoom + 8.0;
+    (pan_x, pan_y, zoom)
+}
+
+pub fn rects_overlap(a: Rect, b: Rect, pad: f32) -> bool {
+    a.x - pad < b.right()
+        && b.x - pad < a.right()
+        && a.y - pad < b.bottom()
+        && b.y - pad < a.bottom()
+}
+
+pub fn circle_hits_rect(cx: f32, cy: f32, r: f32, rect: Rect) -> bool {
+    let nx = cx.clamp(rect.x, rect.right());
+    let ny = cy.clamp(rect.y, rect.bottom());
+    let dx = nx - cx;
+    let dy = ny - cy;
+    dx * dx + dy * dy < r * r
+}
+
+fn inside_view(rect: Rect, width: f32, height: f32, pad: f32) -> bool {
+    rect.x >= pad && rect.y >= pad && rect.right() <= width - pad && rect.bottom() <= height - pad
+}
+
+/// Eight candidate boxes around a node: right, left, below, above, then diagonals.
+pub fn label_candidates(x: f32, y: f32, radius: f32, text: &str) -> [Rect; 8] {
+    let w = text.chars().count() as f32 * CHAR_W;
+    let h = LABEL_LINE_H;
+    let g = 5.0;
+    [
+        Rect {
+            x: x + radius + g,
+            y: y - h / 2.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - radius - g - w,
+            y: y - h / 2.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - w / 2.0,
+            y: y + radius + g - 1.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - w / 2.0,
+            y: y - radius - g + 1.0 - h,
+            w,
+            h,
+        },
+        Rect {
+            x: x + radius + g - 2.0,
+            y: y - radius - g - h + 3.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x + radius + g - 2.0,
+            y: y + radius + g - 3.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - radius - g + 2.0 - w,
+            y: y - radius - g - h + 3.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - radius - g + 2.0 - w,
+            y: y + radius + g - 3.0,
+            w,
+            h,
+        },
+    ]
+}
+
+/// Place labels for the most-linked notes first. Hide a label when no slot is free.
+pub fn place_labels(
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    degrees: &[usize],
+    width: f32,
+    height: f32,
+) -> Vec<Option<Rect>> {
+    let n = screen.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then(a.cmp(&b)));
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut out = vec![None; n];
+    for i in order {
+        let text = &texts[i];
+        if text.is_empty() {
+            continue;
+        }
+        let mut chosen = None;
+        for cand in label_candidates(screen[i].x, screen[i].y, radii[i], text) {
+            if width > 1.0 && height > 1.0 && !inside_view(cand, width, height, 4.0) {
+                continue;
+            }
+            if placed.iter().any(|other| rects_overlap(cand, *other, 3.0)) {
+                continue;
+            }
+            if (0..n)
+                .any(|j| j != i && circle_hits_rect(screen[j].x, screen[j].y, radii[j] + 2.0, cand))
+            {
+                continue;
+            }
+            chosen = Some(cand);
+            break;
+        }
+        if let Some(rect) = chosen {
+            placed.push(rect);
+            out[i] = Some(rect);
+        }
+    }
+    out
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+    fn next_u32(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (self.0 >> 32) as u32
+    }
+    fn signed(&mut self, amp: f32) -> f32 {
+        let unit = (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        unit * amp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dd_vault_core::{GraphEdge, GraphNode};
+
+    fn node(path: &str, title: &str, folder: &str) -> GraphNode {
+        GraphNode {
+            path: path.into(),
+            title: title.into(),
+            folder: folder.into(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn edge(src: &str, dst: &str) -> GraphEdge {
+        GraphEdge {
+            src: src.into(),
+            dst: dst.into(),
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn shorten_keeps_short_titles_and_ellipsizes_long_ones() {
+        assert_eq!(shorten_label("Team workflow"), "Team workflow");
+        let long = "GitHub ldnddev/team archive and migration index";
+        let short = shorten_label(long);
+        assert!(short.chars().count() <= LABEL_LIMIT, "{short}");
+        assert!(short.ends_with('…'), "{short}");
+        assert_eq!(
+            shorten_label("1234567890123456789012345678")
+                .chars()
+                .count(),
+            28
+        );
+    }
+
+    #[test]
+    fn node_diameter_stays_between_18_and_26() {
+        assert_eq!(node_diameter(0), 18.0);
+        assert!(node_diameter(1) >= 18.0);
+        assert_eq!(node_diameter(80), 26.0);
+        assert!(node_diameter(4) > node_diameter(1));
+    }
+
+    #[test]
+    fn folder_group_keeps_each_project_apart() {
+        assert_eq!(folder_group(""), "(root)");
+        assert_eq!(folder_group("rules"), "rules");
+        assert_eq!(folder_group("projects/dd-airraid"), "projects/dd-airraid");
+        assert_eq!(
+            folder_group("projects/dd-siteforge-gui/docs"),
+            "projects/dd-siteforge-gui"
+        );
+    }
+
+    #[test]
+    fn linked_notes_end_closer_than_an_unlinked_pair() {
+        let nodes = vec![
+            node("a.md", "A", "notes"),
+            node("b.md", "B", "notes"),
+            node("c.md", "C", "other"),
+        ];
+        let edges = vec![edge("a.md", "b.md")];
+        let pos = layout_force(&nodes, &edges);
+        let linked = (pos[0].x - pos[1].x).hypot(pos[0].y - pos[1].y);
+        let apart = (pos[0].x - pos[2].x).hypot(pos[0].y - pos[2].y);
+        assert!(linked < apart, "linked {linked} apart {apart}");
+        assert!(pos.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+    }
+
+    #[test]
+    fn layout_is_deterministic_for_the_same_graph() {
+        let nodes = vec![
+            node("a.md", "A", "notes"),
+            node("b.md", "B", "projects/x"),
+            node("c.md", "C", "projects/y"),
+        ];
+        let edges = vec![edge("a.md", "b.md"), edge("b.md", "c.md")];
+        assert_eq!(layout_force(&nodes, &edges), layout_force(&nodes, &edges));
+    }
+
+    #[test]
+    fn fit_puts_every_node_inside_the_window() {
+        let points = vec![
+            Point {
+                x: -400.0,
+                y: -200.0,
+            },
+            Point { x: 500.0, y: 300.0 },
+            Point { x: 0.0, y: 0.0 },
+        ];
+        let radii = vec![13.0, 9.0, 11.0];
+        let (pan_x, pan_y, zoom) = fit_view(&points, &radii, 1100.0, 760.0);
+        for (point, radius) in points.iter().zip(radii.iter()) {
+            let x = point.x * zoom + pan_x;
+            let y = point.y * zoom + pan_y;
+            assert!(x - radius * zoom >= 0.0, "{x}");
+            assert!(y - radius * zoom >= 0.0, "{y}");
+            assert!(x + radius * zoom <= 1100.0, "{x}");
+            assert!(y + radius * zoom <= 760.0, "{y}");
+        }
+        let cx = points.iter().map(|p| p.x).sum::<f32>() / 3.0;
+        let screen_cx = cx * zoom + pan_x;
+        assert!((screen_cx - 550.0).abs() < 80.0, "{screen_cx}");
+    }
+
+    #[test]
+    fn labels_do_not_overlap_each_other_or_foreign_nodes() {
+        let screen = vec![
+            Point { x: 80.0, y: 80.0 },
+            Point { x: 220.0, y: 80.0 },
+            Point { x: 80.0, y: 220.0 },
+            Point { x: 220.0, y: 220.0 },
+        ];
+        let radii = vec![10.0; 4];
+        let texts = vec![
+            "Alpha note".into(),
+            "Beta note".into(),
+            "Gamma note".into(),
+            "Delta note".into(),
+        ];
+        let degrees = vec![3, 2, 1, 0];
+        let placed = place_labels(&screen, &radii, &texts, &degrees, 400.0, 400.0);
+        let shown: Vec<(usize, Rect)> = placed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rect)| rect.map(|rect| (i, rect)))
+            .collect();
+        assert!(!shown.is_empty());
+        for (a, (i, ra)) in shown.iter().enumerate() {
+            for (j, rb) in shown.iter().skip(a + 1) {
+                assert!(!rects_overlap(*ra, *rb, 0.0), "labels {i} and {j} overlap");
+            }
+            for (j, point) in screen.iter().enumerate() {
+                if j != *i {
+                    assert!(
+                        !circle_hits_rect(point.x, point.y, radii[j], *ra),
+                        "label {i} hits node {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_with_no_free_slot_is_hidden() {
+        let screen = vec![Point { x: 20.0, y: 20.0 }, Point { x: 24.0, y: 22.0 }];
+        let radii = vec![12.0, 12.0];
+        let texts = vec![
+            "Very long title here!!!!".into(),
+            "Also a long title!!!!".into(),
+        ];
+        let placed = place_labels(&screen, &radii, &texts, &[1, 1], 40.0, 40.0);
+        assert!(placed.iter().any(Option::is_none), "{placed:?}");
+    }
+
+    #[test]
+    fn eight_candidate_slots_are_distinct() {
+        let slots = label_candidates(100.0, 100.0, 10.0, "Note");
+        for i in 0..slots.len() {
+            for j in i + 1..slots.len() {
+                assert_ne!(slots[i], slots[j]);
+            }
+        }
+    }
+}
