@@ -53,11 +53,16 @@ pub fn node_radius(degree: usize) -> f32 {
 }
 
 pub fn shorten_label(title: &str) -> String {
+    shorten_to(title, LABEL_LIMIT)
+}
+
+pub fn shorten_to(title: &str, limit: usize) -> String {
     let chars: Vec<char> = title.chars().collect();
-    if chars.len() <= LABEL_LIMIT {
+    if chars.len() <= limit {
         return title.to_string();
     }
-    let mut cut: String = chars[..LABEL_LIMIT - 1].iter().collect();
+    let keep = limit.saturating_sub(1).max(1);
+    let mut cut: String = chars[..keep.min(chars.len())].iter().collect();
     while cut.ends_with(' ') {
         cut.pop();
     }

@@ -9827,7 +9827,7 @@ fn graph_panel(
                     .text_color(rgb(theme.modal_header))
                     .child(format!(
                         "{}  ·  {}",
-                        crate::graph_layout::shorten_label(title),
+                        crate::graph_layout::shorten_to(title, 22),
                         paint.panel_links.len()
                     )),
             );
@@ -9838,7 +9838,7 @@ fn graph_panel(
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_color(rgb(theme.text_primary))
-                    .child(crate::graph_layout::shorten_label(link_title)),
+                    .child(crate::graph_layout::shorten_to(link_title, 22)),
             );
         }
         if paint.panel_links.len() > shown {
