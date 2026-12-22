@@ -688,6 +688,7 @@ fn kept_chars(label: &str) -> usize {
 }
 
 /// True when a drawn label is the full title or keeps 12 characters before the ellipsis.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn label_is_readable(label: &str, title: &str) -> bool {
     label == title || kept_chars(label) >= LABEL_MIN
 }
