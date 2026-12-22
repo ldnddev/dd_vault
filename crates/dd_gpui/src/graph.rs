@@ -197,6 +197,7 @@ pub struct GraphBoard {
     pub view_w: f32,
     pub view_h: f32,
     pub needs_fit: bool,
+    pub view_locked: bool,
     pub hover: Option<String>,
     pub selected: Option<String>,
 }
@@ -232,6 +233,7 @@ impl GraphBoard {
             view_w: 0.0,
             view_h: 0.0,
             needs_fit: true,
+            view_locked: false,
             hover: None,
             selected: None,
         }
@@ -254,6 +256,7 @@ impl GraphBoard {
         self.pan_y = pan_y;
         self.zoom = zoom;
         self.needs_fit = false;
+        self.view_locked = false;
     }
 
     pub fn ensure_fit(&mut self, width: f32, height: f32) {
@@ -261,7 +264,7 @@ impl GraphBoard {
             return;
         }
         let size_changed = (self.view_w - width).abs() > 1.0 || (self.view_h - height).abs() > 1.0;
-        if self.needs_fit || (self.view_w <= 1.0 && size_changed) {
+        if self.needs_fit || (!self.view_locked && size_changed) {
             self.fit_to(width, height);
         } else {
             self.view_w = width;
@@ -272,12 +275,14 @@ impl GraphBoard {
     pub fn pan(&mut self, dx: f32, dy: f32) {
         self.pan_x += dx;
         self.pan_y += dy;
+        self.view_locked = true;
     }
 
     /// Zoom around a screen point. The world point under that pixel stays put.
     pub fn zoom_at(&mut self, factor: f32, sx: f32, sy: f32) {
         let (world_x, world_y) = self.screen_to_world(sx, sy);
-        self.zoom = (self.zoom * factor).clamp(0.25, 4.0);
+        self.zoom = (self.zoom * factor).clamp(0.05, 4.0);
+        self.view_locked = true;
         self.pan_x = sx - world_x * self.zoom;
         self.pan_y = sy - world_y * self.zoom;
     }
@@ -713,6 +718,17 @@ mod tests {
         assert!(empty.empty);
         assert!(empty.nodes.is_empty());
         assert!(empty.edges.is_empty());
+    }
+
+    #[test]
+    fn layout_span_stays_near_the_window() {
+        let board = GraphBoard::from_graph(&sample(65));
+        let min_x = board.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+        let max_x = board.nodes.iter().map(|n| n.x).fold(f32::MIN, f32::max);
+        let min_y = board.nodes.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+        let max_y = board.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
+        assert!(max_x - min_x <= 821.0, "{}", max_x - min_x);
+        assert!(max_y - min_y <= 821.0, "{}", max_y - min_y);
     }
 
     #[test]
