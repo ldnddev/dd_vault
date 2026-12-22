@@ -11,7 +11,7 @@ pub const LAYOUT_K: f32 = 70.0;
 pub const GROUP_PULL: f32 = 0.3;
 pub const LAYOUT_ITERS: usize = 600;
 pub const FIT_MARGIN: f32 = 56.0;
-pub const ZOOM_MIN: f32 = 0.25;
+pub const ZOOM_MIN: f32 = 0.05;
 pub const ZOOM_MAX: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,8 +170,8 @@ pub fn layout_force(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<Point> {
             }
         }
         for i in 0..n {
-            disp[i].x -= pos[i].x * 0.01;
-            disp[i].y -= pos[i].y * 0.01;
+            disp[i].x -= pos[i].x * 0.08;
+            disp[i].y -= pos[i].y * 0.08;
             let len = (disp[i].x * disp[i].x + disp[i].y * disp[i].y).sqrt() + 1e-9;
             let step = len.min(temp);
             pos[i].x += disp[i].x / len * step;
@@ -179,7 +179,34 @@ pub fn layout_force(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<Point> {
         }
         temp = (temp * 0.985).max(k * 0.01);
     }
+    normalize_span(&mut pos, 820.0);
     pos
+}
+
+/// Keep the laid-out graph near window size so fit zoom stays close to 1
+/// and nodes stay near their 18–26 px size.
+fn normalize_span(pos: &mut [Point], target: f32) {
+    if pos.len() < 2 {
+        return;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for point in pos.iter() {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    let span = (max_x - min_x).max(max_y - min_y).max(1.0);
+    let scale = target / span;
+    let cx = (min_x + max_x) / 2.0;
+    let cy = (min_y + max_y) / 2.0;
+    for point in pos.iter_mut() {
+        point.x = (point.x - cx) * scale;
+        point.y = (point.y - cy) * scale;
+    }
 }
 
 fn init_groups(n: usize, group_index: &[usize], group_count: usize, rng: &mut Rng) -> Vec<Point> {
