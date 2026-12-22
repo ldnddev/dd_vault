@@ -2932,6 +2932,43 @@ fn link_map_shows_outgoing_and_backlinks() {
 }
 
 #[test]
+fn local_graph_draws_links_and_tab_enter_recentres() {
+    let (_dir, mut app) = vault_app();
+    let root = app.vault.as_ref().unwrap().root.clone();
+    std::fs::write(root.join("notes/target.md"), "# Target\nSee [[from]].\n").unwrap();
+    std::fs::write(root.join("notes/from.md"), "# From\nSee [[target]].\n").unwrap();
+    std::fs::write(root.join("notes/other.md"), "# Other\nSee [[target]].\n").unwrap();
+    let vault = app.vault.clone().unwrap();
+    dd_vault_core::Index::rebuild(&vault).unwrap();
+    app.index = Some(dd_vault_core::Index::open(&vault.meta_dir).unwrap());
+    app.open_file(std::path::PathBuf::from("notes/target.md"));
+    app.open_local_graph();
+    let text = buffer_text(&mut app, 120, 40);
+    assert!(text.contains("Link graph"), "{text}");
+    assert!(text.contains("Links here"), "{text}");
+    assert!(text.contains("Links out"), "{text}");
+    assert!(text.contains("From"), "{text}");
+    assert!(text.contains("Other"), "{text}");
+    assert!(text.contains('◆'), "{text}");
+    send_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let opened = app.editor.rel.clone().unwrap_or_default();
+    assert!(
+        opened == "notes/from.md" || opened == "notes/other.md",
+        "{opened}"
+    );
+    assert!(matches!(app.modal, Some(Modal::LocalGraph { .. })));
+    let again = buffer_text(&mut app, 120, 40);
+    assert!(again.contains("Link graph"), "{again}");
+    assert!(again.contains("Target"), "{again}");
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    app.open_finder(FinderKind::LinkMap);
+    let map = buffer_text(&mut app, 80, 24);
+    assert!(map.contains("Link map"), "{map}");
+}
+
+#[test]
 fn gf_exact_path_opens_that_note_and_a_short_name_asks() {
     let (_dir, mut app) = vault_app();
     let root = app.vault.as_ref().unwrap().root.clone();
@@ -3412,7 +3449,7 @@ fn finder_and_palette_scroll_with_the_selection() {
     }
     let palette = buffer_text(&mut app, 80, 24);
     assert!(palette.contains("Git push"), "{palette}");
-    assert!(palette.contains("36 of 36"), "{palette}");
+    assert!(palette.contains("37 of 37"), "{palette}");
     assert!(!palette.contains("Save note"), "{palette}");
 }
 

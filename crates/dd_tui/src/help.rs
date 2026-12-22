@@ -107,6 +107,7 @@ pub fn build_help_text(theme: &AppTheme, width: usize) -> Text<'static> {
             ("<Space>tg", "Tag search"),
             ("<Space>bl", "Backlinks for the open note"),
             ("<Space>bm", "Link map: outgoing links and backlinks"),
+            ("<Space>g", "Local link graph for the open note"),
             ("Link health", "Unresolved links, ambiguous names, orphans"),
             (
                 "<Space>vv",
