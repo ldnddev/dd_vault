@@ -5,7 +5,7 @@ use dd_vault_core::{GraphEdge, GraphNode};
 pub const MIN_DIAMETER: f32 = 18.0;
 pub const MAX_DIAMETER: f32 = 26.0;
 pub const LABEL_LIMIT: usize = 28;
-pub const LABEL_LINE_H: f32 = 20.0;
+pub const LABEL_LINE_H: f32 = 17.0;
 /// DejaVu Sans Mono at the window's 14 px text size. Measured advance is
 /// 1233/2048*14 = 8.4287 px. 8.0 px boxes were too narrow, so labels ran
 /// across nodes and past the window edge.
@@ -14,12 +14,15 @@ pub const LABEL_HALO: f32 = 3.0;
 pub const VIEW_PAD_X: f32 = 8.0;
 pub const VIEW_PAD_TOP: f32 = 36.0;
 pub const VIEW_PAD_BOTTOM: f32 = 32.0;
-pub const LAYOUT_K: f32 = 70.0;
+pub const LAYOUT_K: f32 = 110.0;
 pub const GROUP_PULL: f32 = 0.3;
 pub const LAYOUT_ITERS: usize = 600;
 pub const FIT_MARGIN: f32 = 56.0;
 pub const ZOOM_MIN: f32 = 0.05;
 pub const ZOOM_MAX: f32 = 4.0;
+/// Automatic fit never enlarges nodes past their laid-out size.
+/// Wheel zoom can still go up to `ZOOM_MAX`.
+pub const FIT_ZOOM_MAX: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -192,7 +195,39 @@ pub fn layout_force(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<Point> {
         temp = (temp * 0.985).max(k * 0.01);
     }
     normalize_span(&mut pos, 820.0);
+    // Open gaps for labels, then restore the window-sized span so fit zoom
+    // stays where the full graph already sat.
+    separate_nodes(&mut pos, 72.0);
+    normalize_span(&mut pos, 820.0);
     pos
+}
+
+/// Push nodes apart until neighbors have room for a short label.
+fn separate_nodes(pos: &mut [Point], min_dist: f32) {
+    for _ in 0..80 {
+        let mut moved = false;
+        for i in 0..pos.len() {
+            for j in i + 1..pos.len() {
+                let dx = pos[j].x - pos[i].x;
+                let dy = pos[j].y - pos[i].y;
+                let dist = (dx * dx + dy * dy).sqrt() + 1e-3;
+                if dist >= min_dist {
+                    continue;
+                }
+                let push = (min_dist - dist) * 0.5;
+                let ux = dx / dist;
+                let uy = dy / dist;
+                pos[i].x -= ux * push;
+                pos[i].y -= uy * push;
+                pos[j].x += ux * push;
+                pos[j].y += uy * push;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
 }
 
 /// Keep the laid-out graph near window size so fit zoom stays close to 1
@@ -264,7 +299,7 @@ pub fn fit_view(points: &[Point], radii: &[f32], width: f32, height: f32) -> (f3
     let avail_h = (height - margin * 2.0 - 24.0).max(1.0);
     let zoom = (avail_w / box_w)
         .min(avail_h / box_h)
-        .clamp(ZOOM_MIN, ZOOM_MAX);
+        .clamp(ZOOM_MIN, FIT_ZOOM_MAX);
     let cx = (min_x + max_x) / 2.0;
     let cy = (min_y + max_y) / 2.0;
     let pan_x = width / 2.0 - cx * zoom;
@@ -288,7 +323,13 @@ pub fn circle_hits_rect(cx: f32, cy: f32, r: f32, rect: Rect) -> bool {
 }
 
 pub fn label_width(text: &str, char_w: f32) -> f32 {
-    text.chars().count() as f32 * char_w.max(CHAR_W)
+    text.chars().count() as f32 * char_w.max(CHAR_W) + 2.0
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedLabel {
+    pub rect: Rect,
+    pub text: String,
 }
 
 fn halo_rect(rect: Rect) -> Rect {
@@ -323,7 +364,7 @@ pub fn label_candidates_with_width(
 ) -> [Rect; 8] {
     let w = label_width(text, char_w);
     let h = LABEL_LINE_H;
-    let g = 5.0;
+    let g = 8.0;
     [
         Rect {
             x: x + radius + g,
@@ -398,42 +439,164 @@ pub fn place_labels_measured(
     height: f32,
     char_w: f32,
 ) -> Vec<Option<Rect>> {
+    place_labels_blocked(screen, radii, texts, degrees, width, height, char_w, &[])
+        .into_iter()
+        .map(|label| label.map(|label| label.rect))
+        .collect()
+}
+
+pub fn place_labels_blocked(
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    degrees: &[usize],
+    width: f32,
+    height: f32,
+    char_w: f32,
+    blocked: &[Rect],
+) -> Vec<Option<PlacedLabel>> {
     let n = screen.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then(a.cmp(&b)));
     let mut placed: Vec<Rect> = Vec::new();
     let mut out = vec![None; n];
-    for i in order {
-        let text = &texts[i];
-        if text.is_empty() {
+    for &i in &order {
+        if texts[i].is_empty() {
             continue;
         }
-        let mut chosen = None;
-        for cand in label_candidates_with_width(screen[i].x, screen[i].y, radii[i], text, char_w) {
-            if width > 1.0 && height > 1.0 && !label_fits_view(cand, width, height) {
-                continue;
+        let mut forms = vec![texts[i].clone()];
+        for limit in [18usize, 12] {
+            let shorter = shorten_to(&texts[i], limit);
+            if !forms.iter().any(|form| form == &shorter) {
+                forms.push(shorter);
             }
-            let halo = halo_rect(cand);
-            if placed
-                .iter()
-                .any(|other| rects_overlap(halo, halo_rect(*other), 2.0))
-            {
-                continue;
-            }
-            if (0..n)
-                .any(|j| j != i && circle_hits_rect(screen[j].x, screen[j].y, radii[j] + 3.0, halo))
-            {
-                continue;
-            }
-            chosen = Some(cand);
-            break;
         }
-        if let Some(rect) = chosen {
-            placed.push(rect);
-            out[i] = Some(rect);
+        let mut chosen = None;
+        'forms: for form in &forms {
+            for cand in label_slots(screen[i].x, screen[i].y, radii[i], form, char_w) {
+                if label_blocked(cand, screen, radii, i, &placed, blocked, width, height) {
+                    continue;
+                }
+                chosen = Some(PlacedLabel {
+                    rect: cand,
+                    text: form.clone(),
+                });
+                break 'forms;
+            }
+        }
+        // A hub is placed before lower-degree labels, so it can take a farther
+        // slot while that space is still free.
+        if chosen.is_none() && degrees[i] >= 6 {
+            let short = shorten_to(&texts[i], 8);
+            if !forms.iter().any(|form| form == &short) {
+                forms.push(short);
+            }
+            'far: for form in &forms {
+                for cand in label_slots_far(screen[i].x, screen[i].y, radii[i], form, char_w) {
+                    if label_blocked(cand, screen, radii, i, &placed, blocked, width, height) {
+                        continue;
+                    }
+                    chosen = Some(PlacedLabel {
+                        rect: cand,
+                        text: form.clone(),
+                    });
+                    break 'far;
+                }
+            }
+        }
+        if let Some(label) = chosen {
+            placed.push(label.rect);
+            out[i] = Some(label);
         }
     }
     out
+}
+
+pub fn label_slots(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> Vec<Rect> {
+    let mut slots = label_candidates_with_width(x, y, radius, text, char_w).to_vec();
+    let w = label_width(text, char_w);
+    let h = LABEL_LINE_H;
+    let far = radius + 28.0;
+    slots.extend([
+        Rect {
+            x: x + far,
+            y: y - h / 2.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - far - w,
+            y: y - h / 2.0,
+            w,
+            h,
+        },
+        Rect {
+            x: x - w / 2.0,
+            y: y + far,
+            w,
+            h,
+        },
+        Rect {
+            x: x - w / 2.0,
+            y: y - far - h,
+            w,
+            h,
+        },
+    ]);
+    slots
+}
+
+/// Directions past a ring of neighbours, used only when a hub has no nearby slot.
+pub fn label_slots_far(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> Vec<Rect> {
+    let mut slots = label_slots(x, y, radius, text, char_w);
+    let w = label_width(text, char_w);
+    let h = LABEL_LINE_H;
+    for reach in [radius + 16.0, radius + 36.0, radius + 52.0] {
+        for step in 0..16 {
+            let angle = std::f32::consts::TAU * step as f32 / 16.0;
+            let dx = angle.cos();
+            let dy = angle.sin();
+            let extent = dx.abs() * w / 2.0 + dy.abs() * h / 2.0;
+            let cx = x + dx * (reach + extent);
+            let cy = y + dy * (reach + extent);
+            slots.push(Rect {
+                x: cx - w / 2.0,
+                y: cy - h / 2.0,
+                w,
+                h,
+            });
+        }
+    }
+    slots
+}
+
+pub fn label_blocked(
+    cand: Rect,
+    screen: &[Point],
+    radii: &[f32],
+    index: usize,
+    placed: &[Rect],
+    blocked: &[Rect],
+    width: f32,
+    height: f32,
+) -> bool {
+    if width > 1.0 && height > 1.0 && !label_fits_view(cand, width, height) {
+        return true;
+    }
+    let halo = halo_rect(cand);
+    if placed
+        .iter()
+        .any(|other| rects_overlap(halo, halo_rect(*other), 2.0))
+    {
+        return true;
+    }
+    if blocked.iter().any(|other| rects_overlap(halo, *other, 4.0)) {
+        return true;
+    }
+    screen.iter().enumerate().any(|(j, point)| {
+        let extra = if j == index { 1.5 } else { 2.0 };
+        circle_hits_rect(point.x, point.y, radii[j] + extra, halo)
+    })
 }
 
 struct Rng(u64);
@@ -535,6 +698,24 @@ mod tests {
     }
 
     #[test]
+    fn fit_keeps_a_small_result_at_normal_node_size() {
+        let one = [Point { x: 40.0, y: -10.0 }];
+        let (pan_x, pan_y, zoom) = fit_view(&one, &[11.0], 1100.0, 760.0);
+        assert!(zoom <= 1.0, "{zoom}");
+        let screen_x = one[0].x * zoom + pan_x;
+        let screen_y = one[0].y * zoom + pan_y;
+        assert!((screen_x - 550.0).abs() < 1.0, "{screen_x}");
+        assert!((screen_y - 388.0).abs() < 2.0, "{screen_y}");
+        let few = [
+            Point { x: -20.0, y: 0.0 },
+            Point { x: 20.0, y: 8.0 },
+            Point { x: 0.0, y: -16.0 },
+        ];
+        let (_, _, few_zoom) = fit_view(&few, &[10.0, 10.0, 10.0], 1100.0, 760.0);
+        assert!(few_zoom <= 1.0, "{few_zoom}");
+    }
+
+    #[test]
     fn fit_puts_every_node_inside_the_window() {
         let points = vec![
             Point {
@@ -615,7 +796,7 @@ mod tests {
     #[test]
     fn eight_candidate_slots_are_distinct() {
         let slots = label_candidates(100.0, 100.0, 10.0, "Note");
-        assert!((label_width("Mimir", CHAR_W) - 5.0 * 8.43).abs() < 0.01);
+        assert!((label_width("Mimir", CHAR_W) - (5.0 * 8.43 + 2.0)).abs() < 0.01);
         assert!(CHAR_W > 8.0);
         for i in 0..slots.len() {
             for j in i + 1..slots.len() {

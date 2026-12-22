@@ -10018,6 +10018,7 @@ fn graph_panel(
                     .top(px(label.y))
                     .whitespace_nowrap()
                     .text_size(px(14.))
+                    .line_height(px(17.))
                     .text_color(rgb(color))
                     .child(label.text.clone()),
             );
