@@ -282,6 +282,9 @@ impl GraphBoard {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
             node.x += dx / zoom;
             node.y += dy / zoom;
+            // A moved node changes the bounds. Keep the current view so the
+            // other nodes stay where they were on screen.
+            self.view_locked = true;
         }
     }
 
@@ -1171,6 +1174,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn moving_a_node_locks_the_view_so_a_resize_does_not_refit() {
+        let mut board = GraphBoard::from_graph(&linked());
+        board.fit_to(1100.0, 760.0);
+        let zoom = board.zoom;
+        let other = board.world_to_screen(board.nodes[1].x, board.nodes[1].y);
+        board.move_node_screen("notes/a.md", 36.0, -18.0);
+        assert!(board.view_locked);
+        board.ensure_fit(1102.0, 761.0);
+        assert_eq!(board.zoom, zoom);
+        assert_eq!(
+            board.world_to_screen(board.nodes[1].x, board.nodes[1].y),
+            other
+        );
     }
 
     #[test]

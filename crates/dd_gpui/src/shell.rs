@@ -405,6 +405,7 @@ pub struct Shell {
     preview_vis: usize,
     scroll_drag: Option<ScrollDrag>,
     graph_press: Option<GraphPress>,
+    graph_cancel_up: bool,
     tree_port: ScrollPort,
     notes_port: ScrollPort,
     preview_port: ScrollPort,
@@ -786,6 +787,7 @@ impl Shell {
             preview_vis: 1,
             scroll_drag: None,
             graph_press: None,
+            graph_cancel_up: false,
             tree_port: ScrollPort::new(),
             notes_port: ScrollPort::new(),
             preview_port: ScrollPort::new(),
@@ -5916,6 +5918,7 @@ impl Shell {
                 .find(|node| node.path == *path)
                 .map(|node| (node.x, node.y))
         });
+        self.graph_cancel_up = false;
         self.graph_press = Some(GraphPress {
             x,
             y,
@@ -5977,6 +5980,11 @@ impl Shell {
     }
 
     fn graph_mouse_up(&mut self) -> bool {
+        if self.graph_cancel_up {
+            self.graph_cancel_up = false;
+            self.graph_press = None;
+            return matches!(self.overlay, Some(Overlay::Graph { .. }));
+        }
         let Some(press) = self.graph_press.take() else {
             return false;
         };
@@ -6015,7 +6023,7 @@ impl Shell {
     }
 
     fn handle_graph_key(&mut self, press: KeyPress<'_>) {
-        if press.key == "escape" {
+        if press.key == "escape" || press.key == "Escape" || press.key == "esc" {
             if let Some(drag) = self.graph_press.take() {
                 if drag.moved
                     && let (Some(path), Some((x, y))) = (drag.hit, drag.origin)
@@ -6023,6 +6031,9 @@ impl Shell {
                 {
                     board.move_node_world(&path, x, y);
                 }
+                // The button may still be down. The matching release must not
+                // pin the node or close the graph.
+                self.graph_cancel_up = true;
                 return;
             }
             self.overlay = None;
