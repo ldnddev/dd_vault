@@ -10081,8 +10081,8 @@ fn graph_panel(
             .rounded(px(2.))
             .child(
                 div()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
+                    .text_size(px(14.))
+                    .line_height(px(crate::graph::PANEL_ROW_H))
                     .text_color(rgb(theme.modal_header))
                     .child(title.clone()),
             );

@@ -70,12 +70,19 @@ pub fn panel_heading(title: &str, links: usize) -> String {
     format!("{title} · {links} linked notes")
 }
 
+/// Lines the panel title needs so "<note> · N linked notes" stays fully visible.
+pub fn panel_title_rows(heading: &str, char_w: f32) -> usize {
+    let inner = (PANEL_W - 18.0).max(char_w);
+    let width = heading.chars().count() as f32 * char_w.max(1.0);
+    ((width / inner).ceil() as usize).clamp(1, 3)
+}
+
 /// How many linked notes fit under the panel title, and how many do not.
-pub fn panel_shown(view_h: f32, links: usize) -> (usize, usize) {
+pub fn panel_shown(view_h: f32, links: usize, title_rows: usize) -> (usize, usize) {
     let height = if view_h > 1.0 { view_h } else { 760.0 };
     let usable = (height - PANEL_TOP - 28.0 - PANEL_CHROME).max(PANEL_ROW_H);
     let rows = (usable / PANEL_ROW_H).floor() as usize;
-    let budget = rows.saturating_sub(1).max(1);
+    let budget = rows.saturating_sub(title_rows.max(1)).max(1);
     if links <= budget {
         (links, 0)
     } else {
@@ -565,7 +572,11 @@ impl GraphBoard {
                 .find(|node| node.path == *path)
                 .map(|node| panel_heading(&node.title, panel_links.len()))
         });
-        let (panel_shown, panel_more) = panel_shown(self.view_h, panel_links.len());
+        let title_rows = panel_title
+            .as_deref()
+            .map(|title| panel_title_rows(title, self.char_w))
+            .unwrap_or(1);
+        let (panel_shown, panel_more) = panel_shown(self.view_h, panel_links.len(), title_rows);
         GraphPaint {
             edges: screen_edges(&self.edges, &nodes, focus.as_deref()),
             nodes,
@@ -581,8 +592,15 @@ impl GraphBoard {
 
     fn hover_panel_rect(&self, path: &str) -> crate::graph_layout::Rect {
         let links = self.neighbors(path).len();
-        let (shown, more) = panel_shown(self.view_h, links);
-        let rows = 1 + shown + usize::from(more > 0);
+        let title = self
+            .nodes
+            .iter()
+            .find(|node| node.path == path)
+            .map(|node| node.title.as_str())
+            .unwrap_or("");
+        let title_rows = panel_title_rows(&panel_heading(title, links), self.char_w);
+        let (shown, more) = panel_shown(self.view_h, links, title_rows);
+        let rows = title_rows + shown + usize::from(more > 0);
         // The side panel uses the window line height, not the 18 px label row.
         let h = PANEL_CHROME + rows as f32 * PANEL_ROW_H;
         crate::graph_layout::Rect {
@@ -1467,6 +1485,13 @@ mod tests {
         assert_eq!(
             hovered.panel_title.as_deref(),
             Some("Centre hub · 1 linked notes")
+        );
+        assert_eq!(panel_title_rows("Mimir · 14 linked notes", CHAR_W), 1);
+        assert!(
+            panel_title_rows(
+                &panel_heading("01 · Foundations: tokens and type", 2),
+                CHAR_W
+            ) >= 2
         );
 
         board.hover = None;
