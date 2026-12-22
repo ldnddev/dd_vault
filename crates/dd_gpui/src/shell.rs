@@ -15,8 +15,7 @@ use dd_vault_core::{
     ReindexReport, ResolvedLink, Session, TreeState, UndoMove, Vault, VaultConfig, confined_path,
     count_entry_files, create_dir, create_file, daily_rel, ensure_daily, external_open_target,
     filter_folders, focused_tree_cols, folder_label, is_external_url, launch_default_app, link_at,
-    link_health,
-    load_secret_patterns, marked_parts, middle_ellipsis, notes_file_rel, parse_note,
+    link_health, load_secret_patterns, marked_parts, middle_ellipsis, notes_file_rel, parse_note,
     read_vault_bytes, read_vault_text, remap_moved_path, rename_entry, status, today_ymd,
     trash_entry, tree_title_text, usable_credentials, validate_entry_name, wikilink_new_rel,
     write_vault_file,
@@ -859,6 +858,7 @@ impl Shell {
         self.hex_hit = None;
         self.sync_status_toast();
         self.update_body_cols(window);
+        self.fit_graph_view(window);
         let header_right = self
             .open
             .as_ref()
@@ -1818,9 +1818,9 @@ impl Shell {
             Some(Overlay::Notice { .. }) => Some("Esc close"),
             Some(Overlay::MoveTo { .. }) => Some("↑↓ choose    Enter move    Esc cancel"),
             Some(Overlay::FileMenu { .. }) => Some("Enter move    Esc cancel"),
-            Some(Overlay::Graph { .. }) => {
-                Some("drag pan    wheel zoom    click open    f folder    t tag    L local    Esc")
-            }
+            Some(Overlay::Graph { .. }) => Some(
+                "0 fit    wheel zoom at pointer    click open    f folder    t tag    L local    Esc",
+            ),
             None => None,
         }
     }
@@ -3145,6 +3145,19 @@ impl Shell {
             && let Some(editor) = self.theme_editor.as_mut()
         {
             editor.place_hex_cursor(col);
+        }
+    }
+
+    fn mouse_exit(
+        &mut self,
+        _event: &gpui::MouseExitEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Overlay::Graph { board, .. }) = &mut self.overlay
+            && board.hover.take().is_some()
+        {
+            cx.notify();
         }
     }
 
@@ -4502,10 +4515,7 @@ impl Shell {
             .open
             .as_ref()
             .is_some_and(|open| open.index_rx.is_some());
-        let note_rel = self
-            .open
-            .as_ref()
-            .and_then(|open| open.editor.rel.clone());
+        let note_rel = self.open.as_ref().and_then(|open| open.editor.rel.clone());
         if kind == FinderKind::Health {
             return self.health_hits();
         }
@@ -4589,11 +4599,7 @@ impl Shell {
     }
 
     fn link_map_hits(&mut self) -> Vec<FileHit> {
-        let Some(rel) = self
-            .open
-            .as_ref()
-            .and_then(|open| open.editor.rel.clone())
-        else {
+        let Some(rel) = self.open.as_ref().and_then(|open| open.editor.rel.clone()) else {
             self.finder_empty = "Open a note to see its link map";
             return Vec::new();
         };
@@ -5756,39 +5762,53 @@ impl Shell {
                         ..crate::graph::GraphFilter::default()
                     },
                 });
+                self.fit_graph_now();
             }
             Err(err) => self.status = Some(err.to_string()),
         }
     }
 
     fn graph_apply(&mut self) {
-        let Some((source, filter, pan_x, pan_y, zoom)) = (match &self.overlay {
+        let Some((source, filter, view_w, view_h)) = (match &self.overlay {
             Some(Overlay::Graph {
                 source,
                 filter,
                 board,
-            }) => Some((
-                source.clone(),
-                filter.clone(),
-                board.pan_x,
-                board.pan_y,
-                board.zoom,
-            )),
+            }) => Some((source.clone(), filter.clone(), board.view_w, board.view_h)),
             _ => None,
         }) else {
             return;
         };
-        let mut board = crate::graph::GraphBoard::from_graph(&crate::graph::apply_filter(
-            &source, &filter,
-        ));
-        board.pan_x = pan_x;
-        board.pan_y = pan_y;
-        board.zoom = zoom;
-        if let Some(Overlay::Graph {
-            board: slot, ..
-        }) = &mut self.overlay
-        {
+        let mut board =
+            crate::graph::GraphBoard::from_graph(&crate::graph::apply_filter(&source, &filter));
+        board.view_w = view_w;
+        board.view_h = view_h;
+        if view_w > 1.0 && view_h > 1.0 {
+            board.fit_to(view_w, view_h);
+        }
+        if let Some(Overlay::Graph { board: slot, .. }) = &mut self.overlay {
             *slot = board;
+        }
+    }
+
+    fn fit_graph_view(&mut self, window: &Window) {
+        let width = window.viewport_size().width / px(1.);
+        let height = window.viewport_size().height / px(1.);
+        let char_w = (self.char_w / px(1.)).max(crate::graph_layout::CHAR_W);
+        if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+            board.char_w = char_w;
+            board.ensure_fit(width, height);
+        }
+    }
+
+    fn fit_graph_now(&mut self) {
+        if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+            if board.view_w > 1.0 && board.view_h > 1.0 {
+                let (w, h) = (board.view_w, board.view_h);
+                board.fit_to(w, h);
+            } else {
+                board.needs_fit = true;
+            }
         }
     }
 
@@ -5816,11 +5836,21 @@ impl Shell {
     }
 
     fn graph_mouse_move(&mut self, event: &MouseMoveEvent) -> bool {
+        let x = event.position.x / px(1.);
+        let y = event.position.y / px(1.);
+        if self.graph_press.is_none() {
+            let Some(Overlay::Graph { board, .. }) = &mut self.overlay else {
+                return false;
+            };
+            let next = board.node_at(x, y).map(str::to_string);
+            if board.hover != next {
+                board.hover = next;
+            }
+            return true;
+        }
         let Some(origin) = self.graph_press.as_ref().map(|press| (press.x, press.y)) else {
             return false;
         };
-        let x = event.position.x / px(1.);
-        let y = event.position.y / px(1.);
         let dx = x - origin.0;
         let dy = y - origin.1;
         if dx.hypot(dy) < 3.0 {
@@ -5861,7 +5891,12 @@ impl Shell {
             return true;
         }
         let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
-        board.zoom_at(factor, 480.0, 300.0);
+        let sx = event.position.x / px(1.);
+        let sy = event.position.y / px(1.);
+        board.zoom_at(factor, sx, sy);
+        // Zoom moves nodes under the pointer. Keep the panel only if that
+        // point is still on a node, and never leave a stale hover behind.
+        board.hover = board.node_at(sx, sy).map(str::to_string);
         true
     }
 
@@ -5901,12 +5936,44 @@ impl Shell {
             return;
         };
         match press.key {
+            "0" => {
+                if board.view_w > 1.0 && board.view_h > 1.0 {
+                    let (w, h) = (board.view_w, board.view_h);
+                    board.fit_to(w, h);
+                } else {
+                    board.needs_fit = true;
+                }
+            }
             "h" | "left" => board.pan(-48.0, 0.0),
             "l" | "right" => board.pan(48.0, 0.0),
             "k" | "up" => board.pan(0.0, -48.0),
             "j" | "down" => board.pan(0.0, 48.0),
-            "=" | "+" => board.zoom_at(1.15, 480.0, 300.0),
-            "-" | "_" => board.zoom_at(1.0 / 1.15, 480.0, 300.0),
+            "=" | "+" => {
+                let cx = if board.view_w > 1.0 {
+                    board.view_w / 2.0
+                } else {
+                    480.0
+                };
+                let cy = if board.view_h > 1.0 {
+                    board.view_h / 2.0
+                } else {
+                    300.0
+                };
+                board.zoom_at(1.15, cx, cy);
+            }
+            "-" | "_" => {
+                let cx = if board.view_w > 1.0 {
+                    board.view_w / 2.0
+                } else {
+                    480.0
+                };
+                let cy = if board.view_h > 1.0 {
+                    board.view_h / 2.0
+                } else {
+                    300.0
+                };
+                board.zoom_at(1.0 / 1.15, cx, cy);
+            }
             _ => {}
         }
     }
@@ -8096,6 +8163,7 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_exit(cx.listener(Self::mouse_exit))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .size_full()
@@ -9638,7 +9706,20 @@ fn line_hit(entity: Entity<Shell>, slot: LineSlot, prefix: usize) -> gpui::Div {
     )
 }
 
-fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Entity<Shell>) -> gpui::Div {
+fn mix_rgb(from: u32, toward: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let start = ((from >> shift) & 0xff) as f32;
+        let end = ((toward >> shift) & 0xff) as f32;
+        (start + (end - start) * amount).round().clamp(0.0, 255.0) as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn graph_panel(
+    theme: &GuiTheme,
+    paint: &crate::graph::GraphPaint,
+    _entity: Entity<Shell>,
+) -> gpui::Div {
     let mut layer = div()
         .absolute()
         .inset(px(0.))
@@ -9648,11 +9729,15 @@ fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Enti
                 .absolute()
                 .top(px(8.))
                 .left(px(12.))
+                .right(px(12.))
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_color(rgb(theme.modal_header))
                 .child(format!(
-                    "Graph  {}    {}    drag pan    wheel or +/- zoom    click open    Esc",
+                    "Graph  {} notes    {}    zoom {:.2}",
                     paint.nodes.len(),
-                    paint.caption
+                    paint.caption,
+                    paint.zoom
                 )),
         );
     if paint.empty {
@@ -9665,18 +9750,29 @@ fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Enti
                 .child("No notes"),
         );
     }
-    let edge_color = theme.border_active;
+    let edge_idle = theme.border_active;
+    let edge_hot = theme.links;
+    let edge_dim = mix_rgb(theme.border_default, theme.modal_background, 0.62);
+    let hover_on = paint.panel_title.is_some();
     let segments = paint.edges.clone();
     layer = layer.child(
         canvas(
             move |_bounds, _window, _cx| segments,
             move |bounds, segments, window, _cx| {
                 for segment in segments {
-                    let mut path = gpui::PathBuilder::stroke(px(1.5));
+                    let width = if segment.hot { 2.0 } else { 1.0 };
+                    let color = if hover_on && !segment.hot {
+                        edge_dim
+                    } else if segment.hot {
+                        edge_hot
+                    } else {
+                        edge_idle
+                    };
+                    let mut path = gpui::PathBuilder::stroke(px(width));
                     path.move_to(bounds.origin + point(px(segment.x1), px(segment.y1)));
                     path.line_to(bounds.origin + point(px(segment.x2), px(segment.y2)));
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, rgb(edge_color));
+                        window.paint_path(path, rgb(color));
                     }
                 }
             },
@@ -9684,29 +9780,100 @@ fn graph_panel(theme: &GuiTheme, paint: &crate::graph::GraphPaint, _entity: Enti
         .absolute()
         .size_full(),
     );
-    let diameter = crate::graph::NODE_RADIUS * 2.0 * paint.zoom;
-    for (path, title, x, y) in &paint.nodes {
-        let label = if title.is_empty() { path.clone() } else { title.clone() };
+    for node in &paint.nodes {
+        let diameter = (node.radius * 2.0).max(1.0);
+        let fill = if node.hot {
+            mix_rgb(theme.links, theme.text_primary, 0.28)
+        } else if node.dim {
+            mix_rgb(theme.links, theme.modal_background, 0.72)
+        } else {
+            theme.links
+        };
+        let border = if node.hot {
+            theme.text_active_focus
+        } else if node.dim {
+            mix_rgb(theme.border_default, theme.modal_background, 0.55)
+        } else {
+            theme.border_default
+        };
         layer = layer.child(
             div()
                 .absolute()
-                .left(px(x - diameter / 2.0))
-                .top(px(y - diameter / 2.0))
+                .left(px(node.x - diameter / 2.0))
+                .top(px(node.y - diameter / 2.0))
                 .w(px(diameter))
                 .h(px(diameter))
                 .rounded(px(diameter))
-                .bg(rgb(theme.links))
+                .bg(rgb(fill))
                 .border_1()
-                .border_color(rgb(theme.border_default)),
+                .border_color(rgb(border)),
         );
-        layer = layer.child(
-            div()
-                .absolute()
-                .left(px(x + diameter / 2.0 + 4.0))
-                .top(px(y - 8.0))
-                .text_color(rgb(theme.text_primary))
-                .child(label),
-        );
+        if let Some(label) = &node.label {
+            let color = if node.dim {
+                theme.text_secondary
+            } else {
+                theme.text_primary
+            };
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(label.x - 2.0))
+                    .top(px(label.y - 1.0))
+                    .w(px(label.w + 4.0))
+                    .h(px(label.h + 2.0))
+                    .bg(rgb(theme.modal_background)),
+            );
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(label.x))
+                    .top(px(label.y))
+                    .whitespace_nowrap()
+                    .text_size(px(14.))
+                    .line_height(px(17.))
+                    .text_color(rgb(color))
+                    .child(label.text.clone()),
+            );
+        }
+    }
+    if let Some(title) = &paint.panel_title {
+        let mut panel = div()
+            .absolute()
+            .top(px(36.))
+            .right(px(12.))
+            .w(px(crate::graph::PANEL_W))
+            .overflow_hidden()
+            .px(px(8.))
+            .py(px(6.))
+            .bg(rgb(theme.modal_background))
+            .border_1()
+            .border_color(rgb(theme.border_active))
+            .rounded(px(2.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(crate::graph::PANEL_ROW_H))
+                    .text_color(rgb(theme.modal_header))
+                    .child(title.clone()),
+            );
+        for (_, link_title) in paint.panel_links.iter().take(paint.panel_shown) {
+            panel = panel.child(
+                div()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_color(rgb(theme.text_primary))
+                    .child(crate::graph_layout::shorten_to(link_title, 32)),
+            );
+        }
+        if paint.panel_more > 0 {
+            panel = panel.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(format!("{} more", paint.panel_more)),
+            );
+        }
+        layer = layer.child(panel);
     }
     layer
 }
