@@ -219,6 +219,7 @@ enum Confirm {
         plan: MovePlan,
         message: String,
     },
+    ResetGraphPins,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,8 +271,11 @@ enum FinderKind {
 struct GraphPress {
     x: f32,
     y: f32,
+    start_x: f32,
+    start_y: f32,
     hit: Option<String>,
     moved: bool,
+    origin: Option<(f32, f32)>,
 }
 
 enum Overlay {
@@ -311,7 +315,7 @@ enum Overlay {
         rel: PathBuf,
     },
     Graph {
-        board: crate::graph::GraphBoard,
+        board: Box<crate::graph::GraphBoard>,
         source: dd_vault_core::NoteGraph,
         filter: crate::graph::GraphFilter,
     },
@@ -1669,6 +1673,7 @@ impl Shell {
                     "r rename and move    f another folder    Esc cancel".into()
                 }
                 Some(Confirm::MoveBlocked { .. }) => "r retry    Esc cancel".into(),
+                Some(Confirm::ResetGraphPins) => "y unpin all    n keep    Esc cancel".into(),
                 None => "y discard    n keep    Esc cancel".into(),
             };
         }
@@ -1902,6 +1907,9 @@ impl Shell {
                 | Confirm::MoveCollision { message, .. }
                 | Confirm::MoveBlocked { message, .. },
             ) => Some(message.clone()),
+            Some(Confirm::ResetGraphPins) => {
+                Some("Unpin every moved node and lay the graph out again?".into())
+            }
             None => None,
         }
     }
@@ -2182,6 +2190,10 @@ impl Shell {
                 | Confirm::MoveCollision { .. }
                 | Confirm::MoveBlocked { .. },
             ) => Effect::None,
+            Some(Confirm::ResetGraphPins) => {
+                self.reset_graph_pins();
+                Effect::None
+            }
             None => Effect::None,
         };
         self.flush_disk_prompt();
@@ -5741,8 +5753,10 @@ impl Shell {
                     .as_ref()
                     .and_then(|open| open.editor.rel.clone())
                     .unwrap_or_default();
+                let mut board = crate::graph::GraphBoard::from_graph(&graph);
+                self.load_graph_pins(&mut board, &graph);
                 self.overlay = Some(Overlay::Graph {
-                    board: crate::graph::GraphBoard::from_graph(&graph),
+                    board: Box::new(board),
                     source: graph,
                     filter: crate::graph::GraphFilter {
                         anchor,
@@ -5766,15 +5780,16 @@ impl Shell {
         }) else {
             return;
         };
-        let mut board =
-            crate::graph::GraphBoard::from_graph(&crate::graph::apply_filter(&source, &filter));
+        let filtered = crate::graph::apply_filter(&source, &filter);
+        let mut board = crate::graph::GraphBoard::from_graph(&filtered);
+        self.load_graph_pins(&mut board, &source);
         board.view_w = view_w;
         board.view_h = view_h;
         if view_w > 1.0 && view_h > 1.0 {
             board.fit_to(view_w, view_h);
         }
         if let Some(Overlay::Graph { board: slot, .. }) = &mut self.overlay {
-            *slot = board;
+            **slot = board;
         }
     }
 
@@ -5797,6 +5812,71 @@ impl Shell {
         }
     }
 
+    fn graph_meta_dir(&self) -> Option<std::path::PathBuf> {
+        self.open.as_ref().map(|open| open.vault.meta_dir.clone())
+    }
+
+    fn load_graph_pins(
+        &self,
+        board: &mut crate::graph::GraphBoard,
+        graph: &dd_vault_core::NoteGraph,
+    ) {
+        let Some(meta) = self.graph_meta_dir() else {
+            return;
+        };
+        let mut file = crate::graph_pins::GraphLayoutFile::load(&meta);
+        let live: std::collections::HashSet<String> =
+            graph.nodes.iter().map(|node| node.path.clone()).collect();
+        let before = file.pins.len();
+        file.retain_existing(&live);
+        if file.pins.len() != before {
+            let _ = file.save(&meta);
+        }
+        board.apply_pins(&file.pins);
+    }
+
+    fn save_graph_pins(&self) {
+        let Some(meta) = self.graph_meta_dir() else {
+            return;
+        };
+        let Some(Overlay::Graph { board, source, .. }) = &self.overlay else {
+            return;
+        };
+        let mut file = crate::graph_pins::GraphLayoutFile::default();
+        for node in &board.nodes {
+            if board.pinned.contains(&node.path) {
+                file.pins.insert(
+                    node.path.clone(),
+                    crate::graph_pins::PinPos {
+                        x: node.x,
+                        y: node.y,
+                    },
+                );
+            }
+        }
+        // Keep pins for notes hidden by the current filter.
+        let existing = crate::graph_pins::GraphLayoutFile::load(&meta);
+        for (path, pin) in existing.pins {
+            if source.nodes.iter().any(|node| node.path == path) && !file.pins.contains_key(&path) {
+                if board.nodes.iter().any(|node| node.path == path) {
+                    continue;
+                }
+                file.pins.insert(path, pin);
+            }
+        }
+        let live: std::collections::HashSet<String> =
+            source.nodes.iter().map(|node| node.path.clone()).collect();
+        file.retain_existing(&live);
+        let _ = file.save(&meta);
+    }
+
+    fn reset_graph_pins(&mut self) {
+        if let Some(meta) = self.graph_meta_dir() {
+            let _ = crate::graph_pins::GraphLayoutFile::default().save(&meta);
+        }
+        self.graph_apply();
+    }
+
     fn graph_paint(&self) -> Option<crate::graph::GraphPaint> {
         match &self.overlay {
             Some(Overlay::Graph { board, filter, .. }) => Some(board.paint(&filter.caption())),
@@ -5811,11 +5891,21 @@ impl Shell {
         let x = event.position.x / px(1.);
         let y = event.position.y / px(1.);
         let hit = board.node_at(x, y).map(str::to_string);
+        let origin = hit.as_ref().and_then(|path| {
+            board
+                .nodes
+                .iter()
+                .find(|node| node.path == *path)
+                .map(|node| (node.x, node.y))
+        });
         self.graph_press = Some(GraphPress {
             x,
             y,
+            start_x: x,
+            start_y: y,
             hit,
             moved: false,
+            origin,
         });
         true
     }
@@ -5833,22 +5923,37 @@ impl Shell {
             }
             return true;
         }
-        let Some(origin) = self.graph_press.as_ref().map(|press| (press.x, press.y)) else {
+        let Some((start_x, start_y, last_x, last_y, hit, already_moved)) =
+            self.graph_press.as_ref().map(|press| {
+                (
+                    press.start_x,
+                    press.start_y,
+                    press.x,
+                    press.y,
+                    press.hit.clone(),
+                    press.moved,
+                )
+            })
+        else {
             return false;
         };
-        let dx = x - origin.0;
-        let dy = y - origin.1;
-        if dx.hypot(dy) < 3.0 {
+        if !already_moved && crate::graph_pins::is_click(x - start_x, y - start_y) {
             return true;
         }
+        let dx = x - last_x;
+        let dy = y - last_y;
         if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
-            board.pan(dx, dy);
+            if let Some(path) = hit.as_deref() {
+                board.move_node_screen(path, dx, dy);
+                board.selected = Some(path.to_string());
+            } else {
+                board.pan(dx, dy);
+            }
         }
         if let Some(press) = &mut self.graph_press {
             press.x = x;
             press.y = y;
             press.moved = true;
-            press.hit = None;
         }
         true
     }
@@ -5858,6 +5963,12 @@ impl Shell {
             return false;
         };
         if press.moved {
+            if let Some(path) = press.hit {
+                if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                    board.pin_path(&path);
+                }
+                self.save_graph_pins();
+            }
             return true;
         }
         if let Some(path) = press.hit {
@@ -5884,8 +5995,58 @@ impl Shell {
 
     fn handle_graph_key(&mut self, press: KeyPress<'_>) {
         if press.key == "escape" {
+            if let Some(drag) = self.graph_press.take() {
+                if drag.moved
+                    && let (Some(path), Some((x, y))) = (drag.hit, drag.origin)
+                    && let Some(Overlay::Graph { board, .. }) = &mut self.overlay
+                {
+                    board.move_node_world(&path, x, y);
+                }
+                return;
+            }
             self.overlay = None;
-            self.graph_press = None;
+            return;
+        }
+        if press.key == "tab" {
+            if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                board.select_step(if press.shift { -1 } else { 1 });
+            }
+            return;
+        }
+        if press.key == "enter" || press.key == "return" {
+            let path = match &self.overlay {
+                Some(Overlay::Graph { board, .. }) => board.selected.clone(),
+                _ => None,
+            };
+            if let Some(path) = path {
+                self.overlay = None;
+                self.navigate(NavigateTo::file(PathBuf::from(path)));
+            }
+            return;
+        }
+        if press.key == "p" {
+            if let Some(Overlay::Graph { board, .. }) = &mut self.overlay
+                && let Some(path) = board.selected.clone()
+            {
+                if board.pinned.contains(&path) {
+                    board.unpin_path(&path);
+                } else {
+                    board.pin_path(&path);
+                }
+            }
+            self.save_graph_pins();
+            return;
+        }
+        if press.shift && press.key == "0" {
+            let has_pins = matches!(
+                &self.overlay,
+                Some(Overlay::Graph { board, .. }) if !board.pinned.is_empty()
+            );
+            if has_pins {
+                self.confirm = Some(Confirm::ResetGraphPins);
+            } else {
+                self.reset_graph_pins();
+            }
             return;
         }
         if press.shift && press.key == "l" {
@@ -5914,6 +6075,28 @@ impl Shell {
             self.graph_apply();
             return;
         }
+        let step = if press.shift { 32.0 } else { 8.0 };
+        let selected = match &self.overlay {
+            Some(Overlay::Graph { board, .. }) => board.selected.clone(),
+            _ => None,
+        };
+        if let Some(path) = selected {
+            let delta = match press.key {
+                "left" => Some((-step, 0.0)),
+                "right" => Some((step, 0.0)),
+                "up" => Some((0.0, -step)),
+                "down" => Some((0.0, step)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = delta {
+                if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                    board.move_node_screen(&path, dx, dy);
+                    board.pin_path(&path);
+                }
+                self.save_graph_pins();
+                return;
+            }
+        }
         let Some(Overlay::Graph { board, .. }) = &mut self.overlay else {
             return;
         };
@@ -5926,10 +6109,14 @@ impl Shell {
                     board.needs_fit = true;
                 }
             }
-            "h" | "left" => board.pan(-48.0, 0.0),
-            "l" | "right" => board.pan(48.0, 0.0),
-            "k" | "up" => board.pan(0.0, -48.0),
-            "j" | "down" => board.pan(0.0, 48.0),
+            "h" => board.pan(-48.0, 0.0),
+            "l" => board.pan(48.0, 0.0),
+            "k" => board.pan(0.0, -48.0),
+            "j" => board.pan(0.0, 48.0),
+            "left" => board.pan(-48.0, 0.0),
+            "right" => board.pan(48.0, 0.0),
+            "up" => board.pan(0.0, -48.0),
+            "down" => board.pan(0.0, 48.0),
             "=" | "+" => {
                 let cx = if board.view_w > 1.0 {
                     board.view_w / 2.0
@@ -8369,6 +8556,7 @@ fn confirm_buttons(confirm: &Confirm) -> Vec<ConfirmButton> {
             ("Cancel", "escape"),
         ],
         Confirm::MoveBlocked { .. } => &[("Retry", "r"), ("Cancel", "escape")],
+        Confirm::ResetGraphPins => &[("Unpin all", "y"), ("Keep", "n")],
     };
     pairs
         .iter()
@@ -9758,11 +9946,25 @@ fn graph_panel(
         } else {
             theme.links
         };
-        let border = if node.hot {
+        let border = if node.selected || node.hot {
             theme.border_active
         } else {
             theme.border_default
         };
+        if node.selected {
+            let ring = diameter + 8.0;
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(node.x - ring / 2.0))
+                    .top(px(node.y - ring / 2.0))
+                    .w(px(ring))
+                    .h(px(ring))
+                    .rounded(px(ring))
+                    .border_2()
+                    .border_color(rgb(theme.border_active)),
+            );
+        }
         layer = layer.child(
             div()
                 .absolute()
@@ -9775,6 +9977,20 @@ fn graph_panel(
                 .border_1()
                 .border_color(rgb(border)),
         );
+        if node.pinned {
+            let mark = 5.0;
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(node.x - mark / 2.0))
+                    .top(px(node.y - mark / 2.0))
+                    .w(px(mark))
+                    .h(px(mark))
+                    .bg(rgb(theme.modal_background))
+                    .border_1()
+                    .border_color(rgb(theme.text_primary)),
+            );
+        }
         if let Some(label) = &node.label {
             let color = if node.dim {
                 theme.text_secondary

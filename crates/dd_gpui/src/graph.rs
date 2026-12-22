@@ -38,6 +38,8 @@ pub struct PaintedNode {
     pub label: Option<PaintedLabel>,
     pub dim: bool,
     pub hot: bool,
+    pub pinned: bool,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +201,7 @@ pub struct GraphBoard {
     pub needs_fit: bool,
     pub hover: Option<String>,
     pub selected: Option<String>,
+    pub pinned: std::collections::HashSet<String>,
 }
 
 impl GraphBoard {
@@ -234,7 +237,66 @@ impl GraphBoard {
             needs_fit: true,
             hover: None,
             selected: None,
+            pinned: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn apply_pins(
+        &mut self,
+        pins: &std::collections::BTreeMap<String, crate::graph_pins::PinPos>,
+    ) {
+        for node in &mut self.nodes {
+            if let Some(pin) = pins.get(&node.path) {
+                node.x = pin.x;
+                node.y = pin.y;
+                self.pinned.insert(node.path.clone());
+            }
+        }
+    }
+
+    pub fn pin_path(&mut self, path: &str) {
+        if self.nodes.iter().any(|node| node.path == path) {
+            self.pinned.insert(path.to_string());
+        }
+    }
+
+    pub fn unpin_path(&mut self, path: &str) {
+        self.pinned.remove(path);
+    }
+
+    pub fn move_node_world(&mut self, path: &str, x: f32, y: f32) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
+            node.x = x;
+            node.y = y;
+        }
+    }
+
+    pub fn move_node_screen(&mut self, path: &str, dx: f32, dy: f32) {
+        let zoom = self.zoom.max(0.01);
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
+            node.x += dx / zoom;
+            node.y += dy / zoom;
+        }
+    }
+
+    pub fn select_step(&mut self, delta: isize) {
+        if self.nodes.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.nodes.iter().position(|node| node.path == *path));
+        let next = match current {
+            Some(index) => {
+                let len = self.nodes.len() as isize;
+                ((index as isize + delta).rem_euclid(len)) as usize
+            }
+            None if delta >= 0 => 0,
+            None => self.nodes.len() - 1,
+        };
+        self.selected = Some(self.nodes[next].path.clone());
     }
 
     pub fn fit_to(&mut self, width: f32, height: f32) {
@@ -290,13 +352,21 @@ impl GraphBoard {
         (x * self.zoom + self.pan_x, y * self.zoom + self.pan_y)
     }
 
+    pub fn hit_radius(radius: f32, zoom: f32) -> f32 {
+        (radius * zoom + 4.0).max(12.0)
+    }
+
     pub fn node_at(&self, sx: f32, sy: f32) -> Option<&str> {
+        let paint = self.paint("");
         let mut best: Option<(f32, usize)> = None;
-        for (index, node) in self.nodes.iter().enumerate() {
-            let (x, y) = self.world_to_screen(node.x, node.y);
-            let radius = node.radius * self.zoom;
-            let distance = (x - sx).hypot(y - sy);
-            if distance <= radius && best.is_none_or(|(so_far, _)| distance < so_far) {
+        for (index, node) in paint.nodes.iter().enumerate() {
+            let radius = Self::hit_radius(self.nodes[index].radius, self.zoom);
+            let distance = (node.x - sx).hypot(node.y - sy);
+            let on_label = node.label.as_ref().is_some_and(|label| {
+                sx >= label.x && sx <= label.x + label.w && sy >= label.y && sy <= label.y + label.h
+            });
+            if (distance <= radius || on_label) && best.is_none_or(|(so_far, _)| distance < so_far)
+            {
                 best = Some((distance, index));
             }
         }
@@ -383,6 +453,8 @@ impl GraphBoard {
                     label,
                     dim,
                     hot,
+                    pinned: self.pinned.contains(&node.path),
+                    selected: self.selected.as_deref() == Some(node.path.as_str()),
                 }
             })
             .collect();
@@ -484,6 +556,7 @@ impl GraphBoard {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn screen_nodes(&self) -> Vec<(&str, &str, f32, f32)> {
         self.nodes
             .iter()
@@ -567,7 +640,8 @@ mod tests {
         let path = path.to_string();
         let radius = board.nodes[0].radius;
         assert_eq!(board.node_at(x, y), Some(path.as_str()));
-        assert!(board.node_at(x + radius + 4.0, y).is_none());
+        let miss = GraphBoard::hit_radius(radius, board.zoom) + 24.0;
+        assert!(board.node_at(x, y - miss).is_none());
         board.pan(50.0, -20.0);
         assert!(board.node_at(x, y).is_none());
         assert_eq!(board.node_at(x + 50.0, y - 20.0), Some(path.as_str()));
@@ -777,5 +851,41 @@ mod tests {
             assert_eq!(board.nodes.len(), filtered.nodes.len());
             assert!(board.nodes.iter().all(|node| node.x.is_finite()));
         }
+    }
+
+    #[test]
+    fn hit_target_is_at_least_24px_and_includes_the_label() {
+        let mut board = GraphBoard::from_graph(&sample(1));
+        board.zoom = 0.25;
+        let (path, _, x, y) = board.screen_nodes()[0];
+        let path = path.to_string();
+        assert!(GraphBoard::hit_radius(board.nodes[0].radius, board.zoom) >= 12.0);
+        assert_eq!(board.node_at(x + 11.0, y), Some(path.as_str()));
+        board.zoom = 1.0;
+        board.fit_to(800.0, 560.0);
+        let paint = board.paint("");
+        if let Some(label) = &paint.nodes[0].label {
+            assert_eq!(
+                board.node_at(label.x + 2.0, label.y + 2.0),
+                Some(paint.nodes[0].path.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_node_leaves_the_others_still_and_pins_it() {
+        let mut board = GraphBoard::from_graph(&linked());
+        let other = (board.nodes[1].x, board.nodes[1].y);
+        board.move_node_world("notes/a.md", 40.0, -12.0);
+        board.pin_path("notes/a.md");
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), (40.0, -12.0));
+        assert_eq!((board.nodes[1].x, board.nodes[1].y), other);
+        assert!(board.pinned.contains("notes/a.md"));
+        board.select_step(1);
+        assert_eq!(board.selected.as_deref(), Some("notes/a.md"));
+        board.select_step(1);
+        assert_eq!(board.selected.as_deref(), Some("projects/b.md"));
+        board.select_step(-1);
+        assert_eq!(board.selected.as_deref(), Some("notes/a.md"));
     }
 }

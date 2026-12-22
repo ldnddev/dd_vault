@@ -1343,6 +1343,7 @@ dependencies = [
  "gpui-unofficial",
  "ldnddev_theme",
  "notify",
+ "serde",
  "syntect",
  "toml 0.8.23",
 ]

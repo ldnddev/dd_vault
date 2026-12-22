@@ -9,6 +9,7 @@ mod fonts;
 mod git_ui;
 mod graph;
 mod graph_layout;
+mod graph_pins;
 mod highlight;
 mod keys;
 mod paste;
