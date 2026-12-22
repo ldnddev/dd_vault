@@ -509,8 +509,21 @@ pub fn place_labels_limited(
     let mut placed: Vec<Rect> = Vec::new();
     let mut out = vec![None; n];
     let mut shown = 0usize;
-    for &i in &order {
+    // Reserve the two named hubs before any other label is placed.
+    for &i in &hubs {
         if texts[i].is_empty() {
+            continue;
+        }
+        if let Some(label) = place_hub_label(
+            i, screen, radii, texts, width, height, char_w, blocked, edges, &placed,
+        ) {
+            placed.push(label.rect);
+            out[i] = Some(label);
+            shown += 1;
+        }
+    }
+    for &i in &order {
+        if texts[i].is_empty() || out[i].is_some() {
             continue;
         }
         let required = hubs.contains(&i);
@@ -580,6 +593,82 @@ pub fn place_labels_limited(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_hub_label(
+    index: usize,
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    width: f32,
+    height: f32,
+    char_w: f32,
+    blocked: &[Rect],
+    edges: &[(f32, f32, f32, f32)],
+    placed: &[Rect],
+) -> Option<PlacedLabel> {
+    let forms = readable_forms(&texts[index]);
+    for form in &forms {
+        let mut slots = label_candidates_with_width(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        )
+        .to_vec();
+        slots.extend(label_slots(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        ));
+        slots.extend(hub_slots_clear_of_links(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        ));
+        for cand in slots {
+            if label_blocked(
+                cand, screen, radii, index, placed, blocked, edges, width, height,
+            ) {
+                continue;
+            }
+            return Some(PlacedLabel {
+                rect: cand,
+                text: form.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// Slots between the link rays, and farther out when the centre is packed.
+fn hub_slots_clear_of_links(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> Vec<Rect> {
+    let mut slots = label_slots_far(x, y, radius, text, char_w);
+    let w = label_width(text, char_w);
+    let h = LABEL_LINE_H;
+    for reach in [radius + 48.0, radius + 88.0, radius + 128.0, radius + 168.0] {
+        for step in 0..24 {
+            let angle = std::f32::consts::TAU * (step as f32 + 0.5) / 24.0;
+            let dx = angle.cos();
+            let dy = angle.sin();
+            let extent = dx.abs() * w / 2.0 + dy.abs() * h / 2.0;
+            let cx = x + dx * (reach + extent);
+            let cy = y + dy * (reach + extent);
+            slots.push(Rect {
+                x: cx - w / 2.0,
+                y: cy - h / 2.0,
+                w,
+                h,
+            });
+        }
+    }
+    slots
+}
+
 fn named_hubs(texts: &[String]) -> Vec<usize> {
     texts
         .iter()
@@ -643,21 +732,26 @@ fn place_hub_by_hiding_neighbor(
                     text: form.clone(),
                 });
             }
-            // Hide one lower-priority label that is the only thing in the way.
-            let blocker = out.iter().enumerate().find(|(j, label)| {
-                *j != index
-                    && !hubs.contains(j)
-                    && label.as_ref().is_some_and(|label| {
-                        rects_overlap(halo_rect(cand), halo_rect(label.rect), 2.0)
-                    })
-            });
-            let Some((hide, _)) = blocker else {
+            // Hide every lower-priority label that covers this slot.
+            let blockers: Vec<usize> = out
+                .iter()
+                .enumerate()
+                .filter(|(j, label)| {
+                    *j != index
+                        && !hubs.contains(j)
+                        && label.as_ref().is_some_and(|label| {
+                            rects_overlap(halo_rect(cand), halo_rect(label.rect), 2.0)
+                        })
+                })
+                .map(|(j, _)| j)
+                .collect();
+            if blockers.is_empty() {
                 continue;
-            };
+            }
             let kept: Vec<Rect> = out
                 .iter()
                 .enumerate()
-                .filter(|(j, _)| *j != index && *j != hide)
+                .filter(|(j, _)| *j != index && !blockers.contains(j))
                 .filter_map(|(_, label)| label.as_ref().map(|label| label.rect))
                 .collect();
             if label_blocked(
@@ -665,7 +759,9 @@ fn place_hub_by_hiding_neighbor(
             ) {
                 continue;
             }
-            out[hide] = None;
+            for hide in blockers {
+                out[hide] = None;
+            }
             return Some(PlacedLabel {
                 rect: cand,
                 text: form.clone(),
@@ -1061,6 +1157,81 @@ mod tests {
         ];
         let placed = place_labels(&screen, &radii, &texts, &[1, 1], 40.0, 40.0);
         assert!(placed.iter().any(Option::is_none), "{placed:?}");
+    }
+
+    #[test]
+    fn crowded_hub_labels_hide_every_blocking_neighbour() {
+        // Mimir sits in a knot of nodes. The only open pocket is covered by
+        // two lower-priority labels once those notes are named.
+        let mut screen = vec![Point { x: 420.0, y: 360.0 }, Point { x: 468.0, y: 372.0 }];
+        let mut radii = vec![16.0, 16.0];
+        let mut texts = vec!["Mimir".into(), "Team workflow".into()];
+        let mut degrees = vec![14, 14];
+        for step in 0..16 {
+            let angle = std::f32::consts::TAU * step as f32 / 16.0;
+            screen.push(Point {
+                x: 420.0 + angle.cos() * 46.0,
+                y: 360.0 + angle.sin() * 46.0,
+            });
+            radii.push(12.0);
+            texts.push(format!("Neighbour label {step}"));
+            degrees.push(2);
+        }
+        // Two notes whose labels land in the pocket to the right of the ring.
+        screen.push(Point { x: 560.0, y: 330.0 });
+        screen.push(Point { x: 560.0, y: 390.0 });
+        radii.push(10.0);
+        radii.push(10.0);
+        texts.push("Pocket label one".into());
+        texts.push("Pocket label two".into());
+        degrees.push(8);
+        degrees.push(7);
+        let mut edges = Vec::new();
+        for step in 0..16 {
+            let angle = std::f32::consts::TAU * step as f32 / 16.0;
+            edges.push((
+                420.0,
+                360.0,
+                420.0 + angle.cos() * 180.0,
+                360.0 + angle.sin() * 180.0,
+            ));
+        }
+        let placed = place_labels_limited(
+            &screen,
+            &radii,
+            &texts,
+            &degrees,
+            1100.0,
+            760.0,
+            CHAR_W,
+            &[],
+            &edges,
+            38,
+        );
+        for hub_index in [0usize, 1] {
+            let hub = placed[hub_index]
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} unlabeled", texts[hub_index]));
+            assert_eq!(hub.text, texts[hub_index]);
+            for other in placed.iter().flatten() {
+                if other.text == hub.text {
+                    continue;
+                }
+                assert!(
+                    !rects_overlap(hub.rect, other.rect, 0.0),
+                    "{} overlaps {}",
+                    hub.text,
+                    other.text
+                );
+            }
+            for (index, point) in screen.iter().enumerate() {
+                assert!(
+                    !circle_hits_rect(point.x, point.y, radii[index], hub.rect),
+                    "{} sits on node {index}",
+                    hub.text
+                );
+            }
+        }
     }
 
     #[test]

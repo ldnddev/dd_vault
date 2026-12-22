@@ -1292,4 +1292,107 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn crowded_centre_still_names_mimir_and_team_workflow() {
+        let mut nodes = vec![
+            GraphNode {
+                path: "README.md".into(),
+                title: "Mimir".into(),
+                folder: String::new(),
+                tags: Vec::new(),
+            },
+            GraphNode {
+                path: "rules/team-workflow.md".into(),
+                title: "Team workflow".into(),
+                folder: "rules".into(),
+                tags: Vec::new(),
+            },
+        ];
+        let mut edges = Vec::new();
+        for index in 0..36 {
+            nodes.push(GraphNode {
+                path: format!("notes/{index}.md"),
+                title: format!("Crowded neighbour note {index}"),
+                folder: "notes".into(),
+                tags: Vec::new(),
+            });
+            edges.push(GraphEdge {
+                src: if index % 2 == 0 {
+                    "README.md".into()
+                } else {
+                    "rules/team-workflow.md".into()
+                },
+                dst: format!("notes/{index}.md"),
+                count: 1,
+            });
+        }
+        let mut board = GraphBoard::from_graph(&NoteGraph { nodes, edges });
+        board.fit_to(1100.0, 760.0);
+        // Pull every neighbour onto a tight ring around the two hubs, the way
+        // the fitted vault packs the centre at zoom 1.20.
+        let mimir = board
+            .nodes
+            .iter()
+            .position(|node| node.title == "Mimir")
+            .unwrap();
+        let team = board
+            .nodes
+            .iter()
+            .position(|node| node.title == "Team workflow")
+            .unwrap();
+        let (mx, my) = (board.nodes[mimir].x, board.nodes[mimir].y);
+        let (tx, ty) = (board.nodes[team].x, board.nodes[team].y);
+        board.nodes[team].x = mx + 36.0;
+        board.nodes[team].y = my + 8.0;
+        let _ = (tx, ty);
+        for (offset, node) in board.nodes.iter_mut().enumerate() {
+            if offset == mimir || offset == team {
+                continue;
+            }
+            let angle = offset as f32 * 0.41;
+            let ring = 28.0 + (offset % 5) as f32 * 16.0;
+            let hub = if offset % 2 == 0 {
+                (mx, my)
+            } else {
+                (mx + 36.0, my + 8.0)
+            };
+            node.x = hub.0 + angle.cos() * ring;
+            node.y = hub.1 + angle.sin() * ring;
+        }
+        let paint = board.paint("");
+        for title in ["Mimir", "Team workflow"] {
+            let node = paint.nodes.iter().find(|node| node.title == title).unwrap();
+            let label = node
+                .label
+                .as_ref()
+                .unwrap_or_else(|| panic!("{title} unlabeled in the crowded centre"));
+            assert_eq!(label.text, title);
+            let rect = crate::graph_layout::Rect {
+                x: label.x,
+                y: label.y,
+                w: label.w,
+                h: label.h,
+            };
+            for other in &paint.nodes {
+                let radius = board
+                    .nodes
+                    .iter()
+                    .find(|item| item.path == other.path)
+                    .map(|item| item.radius * board.zoom)
+                    .unwrap_or(8.0);
+                assert!(
+                    !crate::graph_layout::circle_hits_rect(other.x, other.y, radius, rect),
+                    "{title} sits on {}",
+                    other.title
+                );
+            }
+        }
+        let shown = paint
+            .nodes
+            .iter()
+            .filter(|node| node.label.is_some())
+            .count();
+        assert!(shown <= crate::graph_layout::REST_LABELS + 2, "{shown}");
+    }
 }
