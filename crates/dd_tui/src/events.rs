@@ -120,6 +120,9 @@ impl ViewTick {
             Some(Modal::MoveTo {
                 selected, query, ..
             }) => (*selected, query.len(), 0, 7),
+            Some(Modal::LocalGraph {
+                selected, graph, ..
+            }) => (*selected, graph.center_path.len(), graph.linked_count(), 8),
             None => (0, 0, 0, 0),
         };
         let modal_cursor = match &app.modal {
@@ -400,6 +403,8 @@ fn handle_modal(app: &mut App, evt: Event) -> Result<()> {
         handle_finder_key(app, k);
     } else if matches!(app.modal, Some(Modal::Palette { .. })) {
         handle_palette_key(app, k);
+    } else if matches!(app.modal, Some(Modal::LocalGraph { .. })) {
+        handle_local_graph_key(app, k);
     } else if matches!(app.modal, Some(Modal::MoveTo { .. })) {
         handle_move_key(app, k);
     } else if matches!(app.modal, Some(Modal::Notice { .. }))
@@ -412,6 +417,41 @@ fn handle_modal(app: &mut App, evt: Event) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn handle_local_graph_key(app: &mut App, k: KeyEvent) {
+    match k.code {
+        KeyCode::Esc => app.modal = None,
+        KeyCode::Tab => move_local_graph(app, 1),
+        KeyCode::BackTab => move_local_graph(app, -1),
+        KeyCode::Enter => open_local_graph_selection(app),
+        _ => {}
+    }
+}
+
+fn move_local_graph(app: &mut App, delta: isize) {
+    let Some(Modal::LocalGraph { graph, selected }) = &mut app.modal else {
+        return;
+    };
+    let paths = graph.cycle_paths();
+    if paths.is_empty() {
+        return;
+    }
+    let len = paths.len() as isize;
+    *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
+}
+
+fn open_local_graph_selection(app: &mut App) {
+    let Some(Modal::LocalGraph { graph, selected }) = &app.modal else {
+        return;
+    };
+    let paths = graph.cycle_paths();
+    let Some(path) = paths.get(*selected).cloned() else {
+        return;
+    };
+    app.modal = None;
+    app.open_file(std::path::PathBuf::from(&path));
+    app.open_local_graph();
 }
 
 fn handle_picker_key(app: &mut App, k: KeyEvent) {
@@ -890,6 +930,7 @@ fn handle_key(app: &mut App, k: KeyEvent) -> Result<()> {
             (Leader::Space, KeyCode::Char('z')) => app.toggle_focus(),
             (Leader::Space, KeyCode::Char('h')) => app.toggle_zen(),
             (Leader::Space, KeyCode::Char('e')) => app.toggle_explore(),
+            (Leader::Space, KeyCode::Char('g')) => app.open_local_graph(),
             (Leader::Space, KeyCode::Esc)
             | (Leader::SpaceV, KeyCode::Esc)
             | (Leader::SpaceN, KeyCode::Esc)

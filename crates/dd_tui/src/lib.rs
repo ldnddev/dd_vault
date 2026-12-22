@@ -10,6 +10,7 @@ mod git;
 mod help;
 mod highlight;
 mod images;
+mod local_graph;
 mod move_ui;
 mod nav;
 mod open_ext;

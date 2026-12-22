@@ -130,6 +130,10 @@ pub enum Modal {
         selected: usize,
         items: Vec<PaletteItem>,
     },
+    LocalGraph {
+        graph: crate::local_graph::LocalGraph,
+        selected: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1450,6 +1454,27 @@ impl App {
         wait
     }
 
+    pub fn open_local_graph(&mut self) {
+        self.leader = Leader::None;
+        let Some(rel) = self.editor.rel.clone() else {
+            self.push_toast(
+                crate::toasts::ToastLevel::Info,
+                "Open a note to see its link graph",
+            );
+            return;
+        };
+        let Some(idx) = self.index.as_ref() else {
+            self.push_toast(crate::toasts::ToastLevel::Info, "Index is not ready");
+            return;
+        };
+        match build_local_graph(idx, &rel) {
+            Ok(graph) => {
+                self.modal = Some(Modal::LocalGraph { graph, selected: 0 });
+            }
+            Err(err) => self.push_toast(crate::toasts::ToastLevel::Error, err.to_string()),
+        }
+    }
+
     pub fn open_finder(&mut self, kind: FinderKind) {
         self.leader = Leader::None;
         let hits = self.finder_hits(kind, "");
@@ -2093,6 +2118,37 @@ where
         }
     }
     Ok(())
+}
+
+fn build_local_graph(
+    idx: &dd_vault_core::Index,
+    rel: &str,
+) -> Result<crate::local_graph::LocalGraph, dd_vault_core::Error> {
+    let title = idx
+        .note_graph()?
+        .nodes
+        .into_iter()
+        .find(|node| node.path == rel)
+        .map(|node| node.title)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| rel.to_string());
+    let incoming: Vec<(String, String)> = idx
+        .backlinks(rel)?
+        .into_iter()
+        .map(|row| (row.src_path, row.src_title))
+        .collect();
+    let outgoing: Vec<(String, String)> = idx
+        .outgoing(rel)?
+        .into_iter()
+        .filter(|row| !row.path.is_empty())
+        .map(|row| (row.path, row.title))
+        .collect();
+    Ok(crate::local_graph::from_links(
+        rel.to_string(),
+        title,
+        &incoming,
+        &outgoing,
+    ))
 }
 
 impl App {

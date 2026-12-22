@@ -61,6 +61,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         keys: "<Space>bm",
     },
     PaletteItem {
+        id: "local-graph",
+        label: "Local link graph",
+        keys: "<Space>g",
+    },
+    PaletteItem {
         id: "vault",
         label: "Vault picker",
         keys: "<Space>vv",
@@ -267,6 +272,7 @@ impl App {
             "backlinks" => self.open_finder(crate::app::FinderKind::Backlinks),
             "health" => self.open_finder(crate::app::FinderKind::Health),
             "link-map" => self.open_finder(crate::app::FinderKind::LinkMap),
+            "local-graph" => self.open_local_graph(),
             "vault" => self.open_picker(),
             "daily" => self.open_daily(),
             "jump-back" => self.jump_back(),

@@ -55,6 +55,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_notice(frame, app);
     } else if matches!(app.modal, Some(Modal::Palette { .. })) {
         render_palette(frame, app);
+    } else if matches!(app.modal, Some(Modal::LocalGraph { .. })) {
+        render_local_graph(frame, app);
     }
 
     let lift = if !app.ai_layout_visible() {
@@ -2420,4 +2422,22 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+fn render_local_graph(frame: &mut Frame, app: &mut App) {
+    let Some(Modal::LocalGraph { graph, selected }) = &app.modal else {
+        return;
+    };
+    let area = frame.area();
+    let paths = graph.cycle_paths();
+    let selected_path = paths.get(*selected).map(String::as_str);
+    let lines = crate::local_graph::render_lines(graph, selected_path, area.width, area.height);
+    frame.render_widget(Clear, area);
+    let text = lines.join("\n");
+    let paragraph = Paragraph::new(text).style(
+        Style::default()
+            .bg(app.theme.modal_background)
+            .fg(app.theme.modal_text),
+    );
+    frame.render_widget(paragraph, area);
 }
