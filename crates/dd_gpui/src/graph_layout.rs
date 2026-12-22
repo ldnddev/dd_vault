@@ -5,8 +5,15 @@ use dd_vault_core::{GraphEdge, GraphNode};
 pub const MIN_DIAMETER: f32 = 18.0;
 pub const MAX_DIAMETER: f32 = 26.0;
 pub const LABEL_LIMIT: usize = 28;
-pub const LABEL_LINE_H: f32 = 17.0;
-pub const CHAR_W: f32 = 8.0;
+pub const LABEL_LINE_H: f32 = 20.0;
+/// DejaVu Sans Mono at the window's 14 px text size. Measured advance is
+/// 1233/2048*14 = 8.4287 px. 8.0 px boxes were too narrow, so labels ran
+/// across nodes and past the window edge.
+pub const CHAR_W: f32 = 8.43;
+pub const LABEL_HALO: f32 = 3.0;
+pub const VIEW_PAD_X: f32 = 8.0;
+pub const VIEW_PAD_TOP: f32 = 36.0;
+pub const VIEW_PAD_BOTTOM: f32 = 32.0;
 pub const LAYOUT_K: f32 = 70.0;
 pub const GROUP_PULL: f32 = 0.3;
 pub const LAYOUT_ITERS: usize = 600;
@@ -275,13 +282,41 @@ pub fn circle_hits_rect(cx: f32, cy: f32, r: f32, rect: Rect) -> bool {
     dx * dx + dy * dy < r * r
 }
 
-fn inside_view(rect: Rect, width: f32, height: f32, pad: f32) -> bool {
-    rect.x >= pad && rect.y >= pad && rect.right() <= width - pad && rect.bottom() <= height - pad
+pub fn label_width(text: &str, char_w: f32) -> f32 {
+    text.chars().count() as f32 * char_w.max(CHAR_W)
+}
+
+fn halo_rect(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x - LABEL_HALO,
+        y: rect.y - 1.0,
+        w: rect.w + LABEL_HALO * 2.0,
+        h: rect.h + 2.0,
+    }
+}
+
+pub fn label_fits_view(rect: Rect, width: f32, height: f32) -> bool {
+    let rect = halo_rect(rect);
+    rect.x >= VIEW_PAD_X
+        && rect.y >= VIEW_PAD_TOP
+        && rect.right() <= width - VIEW_PAD_X
+        && rect.bottom() <= height - VIEW_PAD_BOTTOM
 }
 
 /// Eight candidate boxes around a node: right, left, below, above, then diagonals.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn label_candidates(x: f32, y: f32, radius: f32, text: &str) -> [Rect; 8] {
-    let w = text.chars().count() as f32 * CHAR_W;
+    label_candidates_with_width(x, y, radius, text, CHAR_W)
+}
+
+pub fn label_candidates_with_width(
+    x: f32,
+    y: f32,
+    radius: f32,
+    text: &str,
+    char_w: f32,
+) -> [Rect; 8] {
+    let w = label_width(text, char_w);
     let h = LABEL_LINE_H;
     let g = 5.0;
     [
@@ -337,6 +372,7 @@ pub fn label_candidates(x: f32, y: f32, radius: f32, text: &str) -> [Rect; 8] {
 }
 
 /// Place labels for the most-linked notes first. Hide a label when no slot is free.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn place_labels(
     screen: &[Point],
     radii: &[f32],
@@ -344,6 +380,18 @@ pub fn place_labels(
     degrees: &[usize],
     width: f32,
     height: f32,
+) -> Vec<Option<Rect>> {
+    place_labels_measured(screen, radii, texts, degrees, width, height, CHAR_W)
+}
+
+pub fn place_labels_measured(
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    degrees: &[usize],
+    width: f32,
+    height: f32,
+    char_w: f32,
 ) -> Vec<Option<Rect>> {
     let n = screen.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -356,15 +404,19 @@ pub fn place_labels(
             continue;
         }
         let mut chosen = None;
-        for cand in label_candidates(screen[i].x, screen[i].y, radii[i], text) {
-            if width > 1.0 && height > 1.0 && !inside_view(cand, width, height, 4.0) {
+        for cand in label_candidates_with_width(screen[i].x, screen[i].y, radii[i], text, char_w) {
+            if width > 1.0 && height > 1.0 && !label_fits_view(cand, width, height) {
                 continue;
             }
-            if placed.iter().any(|other| rects_overlap(cand, *other, 3.0)) {
+            let halo = halo_rect(cand);
+            if placed
+                .iter()
+                .any(|other| rects_overlap(halo, halo_rect(*other), 2.0))
+            {
                 continue;
             }
             if (0..n)
-                .any(|j| j != i && circle_hits_rect(screen[j].x, screen[j].y, radii[j] + 2.0, cand))
+                .any(|j| j != i && circle_hits_rect(screen[j].x, screen[j].y, radii[j] + 3.0, halo))
             {
                 continue;
             }
@@ -519,6 +571,9 @@ mod tests {
         ];
         let degrees = vec![3, 2, 1, 0];
         let placed = place_labels(&screen, &radii, &texts, &degrees, 400.0, 400.0);
+        for rect in placed.iter().flatten() {
+            assert!(label_fits_view(*rect, 400.0, 400.0), "{rect:?}");
+        }
         let shown: Vec<(usize, Rect)> = placed
             .iter()
             .enumerate()
@@ -555,6 +610,8 @@ mod tests {
     #[test]
     fn eight_candidate_slots_are_distinct() {
         let slots = label_candidates(100.0, 100.0, 10.0, "Note");
+        assert!((label_width("Mimir", CHAR_W) - 5.0 * 8.43).abs() < 0.01);
+        assert!(CHAR_W > 8.0);
         for i in 0..slots.len() {
             for j in i + 1..slots.len() {
                 assert_ne!(slots[i], slots[j]);

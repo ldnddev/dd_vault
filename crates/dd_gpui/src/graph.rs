@@ -6,7 +6,8 @@
 use dd_vault_core::{GraphEdge, NoteGraph};
 
 use crate::graph_layout::{
-    Point, degrees, fit_view, layout_force, node_radius, place_labels, shorten_label,
+    CHAR_W, Point, degrees, fit_view, layout_force, node_radius, place_labels_measured,
+    shorten_label,
 };
 
 /// One link, already in screen pixels, from the center of one node to another.
@@ -84,7 +85,7 @@ impl GraphFilter {
         } else {
             self.tag.as_str()
         };
-        format!("{scope}    folder: {folder}    tag: {tag}    L local    f folder    t tag")
+        format!("{scope}    folder: {folder}    tag: {tag}")
     }
 }
 
@@ -200,6 +201,7 @@ pub struct GraphBoard {
     pub view_locked: bool,
     pub hover: Option<String>,
     pub selected: Option<String>,
+    pub char_w: f32,
 }
 
 impl GraphBoard {
@@ -236,6 +238,7 @@ impl GraphBoard {
             view_locked: false,
             hover: None,
             selected: None,
+            char_w: CHAR_W,
         }
     }
 
@@ -347,7 +350,15 @@ impl GraphBoard {
             .map(|node| shorten_label(&node.title))
             .collect();
         let degs: Vec<usize> = self.nodes.iter().map(|node| node.degree).collect();
-        let mut labels = place_labels(&screen, &radii, &shorts, &degs, self.view_w, self.view_h);
+        let mut labels = place_labels_measured(
+            &screen,
+            &radii,
+            &shorts,
+            &degs,
+            self.view_w,
+            self.view_h,
+            self.char_w,
+        );
         let focus = self.focus_path().map(str::to_string);
         let near: std::collections::HashSet<String> = focus
             .as_ref()
@@ -450,24 +461,22 @@ impl GraphBoard {
             } else {
                 short.as_str()
             };
-            for cand in crate::graph_layout::label_candidates(
+            for cand in crate::graph_layout::label_candidates_with_width(
                 screen[index].x,
                 screen[index].y,
                 radii[index],
                 shown,
+                self.char_w,
             ) {
                 if self.view_w > 1.0
                     && self.view_h > 1.0
-                    && (cand.x < 4.0
-                        || cand.y < 4.0
-                        || cand.right() > self.view_w - 4.0
-                        || cand.bottom() > self.view_h - 4.0)
+                    && !crate::graph_layout::label_fits_view(cand, self.view_w, self.view_h)
                 {
                     continue;
                 }
                 if occupied
                     .iter()
-                    .any(|other| crate::graph_layout::rects_overlap(cand, *other, 3.0))
+                    .any(|other| crate::graph_layout::rects_overlap(cand, *other, 4.0))
                 {
                     continue;
                 }
@@ -476,7 +485,7 @@ impl GraphBoard {
                         && crate::graph_layout::circle_hits_rect(
                             point.x,
                             point.y,
-                            radii[j] + 2.0,
+                            radii[j] + 3.0,
                             cand,
                         )
                 }) {
@@ -489,6 +498,7 @@ impl GraphBoard {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn screen_nodes(&self) -> Vec<(&str, &str, f32, f32)> {
         self.nodes
             .iter()
@@ -729,6 +739,48 @@ mod tests {
         let max_y = board.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
         assert!(max_x - min_x <= 821.0, "{}", max_x - min_x);
         assert!(max_y - min_y <= 821.0, "{}", max_y - min_y);
+    }
+
+    #[test]
+    fn fitted_labels_stay_clear_of_nodes_and_the_window_edge() {
+        let mut board = GraphBoard::from_graph(&sample(65));
+        board.char_w = crate::graph_layout::CHAR_W;
+        board.fit_to(1100.0, 760.0);
+        let paint = board.paint("");
+        let shown = paint
+            .nodes
+            .iter()
+            .filter(|node| node.label.is_some())
+            .count();
+        assert!(shown > 0, "some labels should still show");
+        assert!(shown <= paint.nodes.len());
+        for node in &paint.nodes {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let rect = crate::graph_layout::Rect {
+                x: label.x,
+                y: label.y,
+                w: label.w,
+                h: label.h,
+            };
+            assert!(
+                crate::graph_layout::label_fits_view(rect, 1100.0, 760.0),
+                "{} clipped",
+                node.path
+            );
+            for other in &paint.nodes {
+                if other.path == node.path {
+                    continue;
+                }
+                assert!(
+                    !crate::graph_layout::circle_hits_rect(other.x, other.y, other.radius, rect),
+                    "{} runs across {}",
+                    label.text,
+                    other.path
+                );
+            }
+        }
     }
 
     #[test]
