@@ -291,7 +291,7 @@ pub fn help_lines() -> Vec<String> {
             ("<Space>bm", "Link map: outgoing links and backlinks"),
             (
                 "<Space>g",
-                "Note graph: drag pan, wheel zoom, click open, 0 fits",
+                "Note graph: drag a node to pin it, drag empty space to pan, 0 fits, Shift+0 unpins",
             ),
             ("Link health", "Unresolved links, ambiguous names, orphans"),
             (

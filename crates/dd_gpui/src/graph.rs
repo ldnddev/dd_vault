@@ -40,6 +40,8 @@ pub struct PaintedNode {
     pub label: Option<PaintedLabel>,
     pub dim: bool,
     pub hot: bool,
+    pub pinned: bool,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,25 @@ pub struct GraphPaint {
     /// Linked notes listed in the side panel. The rest become a more-count.
     pub panel_shown: usize,
     pub panel_more: usize,
+}
+
+/// Pointer shape for the desktop graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphCursor {
+    Arrow,
+    OpenHand,
+    ClosedHand,
+}
+
+/// Open hand over a node, closed hand while dragging or panning, arrow otherwise.
+pub fn graph_cursor(over_node: bool, dragging_node: bool, panning: bool) -> GraphCursor {
+    if dragging_node || panning {
+        GraphCursor::ClosedHand
+    } else if over_node {
+        GraphCursor::OpenHand
+    } else {
+        GraphCursor::Arrow
+    }
 }
 
 /// Side panel size. The shell draws the same box the label pass keeps clear.
@@ -237,6 +258,7 @@ pub struct GraphBoard {
     pub view_locked: bool,
     pub hover: Option<String>,
     pub selected: Option<String>,
+    pub pinned: std::collections::HashSet<String>,
     pub char_w: f32,
 }
 
@@ -274,8 +296,76 @@ impl GraphBoard {
             view_locked: false,
             hover: None,
             selected: None,
+            pinned: std::collections::HashSet::new(),
             char_w: CHAR_W,
         }
+    }
+
+    pub fn apply_pins(
+        &mut self,
+        pins: &std::collections::BTreeMap<String, crate::graph_pins::PinPos>,
+    ) {
+        for node in &mut self.nodes {
+            if let Some(pin) = pins.get(&node.path) {
+                node.x = pin.x;
+                node.y = pin.y;
+                self.pinned.insert(node.path.clone());
+            }
+        }
+    }
+
+    pub fn pin_path(&mut self, path: &str) {
+        if self.nodes.iter().any(|node| node.path == path) {
+            self.pinned.insert(path.to_string());
+        }
+    }
+
+    pub fn unpin_path(&mut self, path: &str) {
+        self.pinned.remove(path);
+    }
+
+    pub fn move_node_world(&mut self, path: &str, x: f32, y: f32) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
+            node.x = x;
+            node.y = y;
+        }
+    }
+
+    /// Put a dragged node back where the drag started. A pin already on that
+    /// node stays; the cancelled move does not create one.
+    pub fn cancel_node_drag(&mut self, path: &str, origin: (f32, f32)) {
+        self.move_node_world(path, origin.0, origin.1);
+    }
+
+    pub fn move_node_screen(&mut self, path: &str, dx: f32, dy: f32) {
+        let zoom = self.zoom.max(0.01);
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
+            node.x += dx / zoom;
+            node.y += dy / zoom;
+            // A moved node changes the bounds. Keep the current view so the
+            // other nodes stay where they were on screen.
+            self.view_locked = true;
+        }
+    }
+
+    pub fn select_step(&mut self, delta: isize) {
+        if self.nodes.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.nodes.iter().position(|node| node.path == *path));
+        let next = match current {
+            Some(index) => {
+                let len = self.nodes.len() as isize;
+                ((index as isize + delta).rem_euclid(len)) as usize
+            }
+            None if delta >= 0 => 0,
+            None => self.nodes.len() - 1,
+        };
+        self.selected = Some(self.nodes[next].path.clone());
     }
 
     pub fn fit_to(&mut self, width: f32, height: f32) {
@@ -334,13 +424,21 @@ impl GraphBoard {
         (x * self.zoom + self.pan_x, y * self.zoom + self.pan_y)
     }
 
+    pub fn hit_radius(radius: f32, zoom: f32) -> f32 {
+        (radius * zoom + 4.0).max(12.0)
+    }
+
     pub fn node_at(&self, sx: f32, sy: f32) -> Option<&str> {
+        let paint = self.paint("");
         let mut best: Option<(f32, usize)> = None;
-        for (index, node) in self.nodes.iter().enumerate() {
-            let (x, y) = self.world_to_screen(node.x, node.y);
-            let radius = node.radius * self.zoom;
-            let distance = (x - sx).hypot(y - sy);
-            if distance <= radius && best.is_none_or(|(so_far, _)| distance < so_far) {
+        for (index, node) in paint.nodes.iter().enumerate() {
+            let radius = Self::hit_radius(self.nodes[index].radius, self.zoom);
+            let distance = (node.x - sx).hypot(node.y - sy);
+            let on_label = node.label.as_ref().is_some_and(|label| {
+                sx >= label.x && sx <= label.x + label.w && sy >= label.y && sy <= label.y + label.h
+            });
+            if (distance <= radius || on_label) && best.is_none_or(|(so_far, _)| distance < so_far)
+            {
                 best = Some((distance, index));
             }
         }
@@ -474,6 +572,8 @@ impl GraphBoard {
                     label,
                     dim,
                     hot,
+                    pinned: self.pinned.contains(&node.path),
+                    selected: self.selected.as_deref() == Some(node.path.as_str()),
                 }
             })
             .collect();
@@ -786,7 +886,8 @@ mod tests {
         let path = path.to_string();
         let radius = board.nodes[0].radius;
         assert_eq!(board.node_at(x, y), Some(path.as_str()));
-        assert!(board.node_at(x + radius + 4.0, y).is_none());
+        let miss = GraphBoard::hit_radius(radius, board.zoom) + 24.0;
+        assert!(board.node_at(x, y - miss).is_none());
         board.pan(50.0, -20.0);
         assert!(board.node_at(x, y).is_none());
         assert_eq!(board.node_at(x + 50.0, y - 20.0), Some(path.as_str()));
@@ -1064,6 +1165,25 @@ mod tests {
     }
 
     #[test]
+    fn hit_target_is_at_least_24px_and_includes_the_label() {
+        let mut board = GraphBoard::from_graph(&sample(1));
+        board.zoom = 0.25;
+        let (path, _, x, y) = board.screen_nodes()[0];
+        let path = path.to_string();
+        assert!(GraphBoard::hit_radius(board.nodes[0].radius, board.zoom) >= 12.0);
+        assert_eq!(board.node_at(x + 11.0, y), Some(path.as_str()));
+        board.zoom = 1.0;
+        board.fit_to(800.0, 560.0);
+        let paint = board.paint("");
+        if let Some(label) = &paint.nodes[0].label {
+            assert_eq!(
+                board.node_at(label.x + 2.0, label.y + 2.0),
+                Some(paint.nodes[0].path.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn fitted_full_graph_keeps_the_previous_on_screen_size() {
         let mut board = GraphBoard::from_graph(&sample(65));
         board.fit_to(1100.0, 760.0);
@@ -1166,12 +1286,191 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_node_locks_the_view_so_a_resize_does_not_refit() {
+        let mut board = GraphBoard::from_graph(&linked());
+        board.fit_to(1100.0, 760.0);
+        let zoom = board.zoom;
+        let other = board.world_to_screen(board.nodes[1].x, board.nodes[1].y);
+        board.move_node_screen("notes/a.md", 36.0, -18.0);
+        assert!(board.view_locked);
+        board.ensure_fit(1102.0, 761.0);
+        assert_eq!(board.zoom, zoom);
+        assert_eq!(
+            board.world_to_screen(board.nodes[1].x, board.nodes[1].y),
+            other
+        );
+    }
+
+    #[test]
+    fn cancelling_a_drag_restores_the_start_and_does_not_pin() {
+        let mut board = GraphBoard::from_graph(&linked());
+        let origin = (board.nodes[0].x, board.nodes[0].y);
+        let other = (board.nodes[1].x, board.nodes[1].y);
+        board.move_node_screen("notes/a.md", 48.0, -24.0);
+        assert_ne!((board.nodes[0].x, board.nodes[0].y), origin);
+        board.cancel_node_drag("notes/a.md", origin);
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), origin);
+        assert_eq!((board.nodes[1].x, board.nodes[1].y), other);
+        assert!(!board.pinned.contains("notes/a.md"));
+
+        board.pin_path("notes/a.md");
+        let pinned_at = (board.nodes[0].x, board.nodes[0].y);
+        board.move_node_screen("notes/a.md", -30.0, 18.0);
+        board.cancel_node_drag("notes/a.md", pinned_at);
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), pinned_at);
+        assert!(board.pinned.contains("notes/a.md"));
+    }
+
+    #[test]
+    fn graph_cursor_follows_the_pointer_and_the_drag() {
+        assert_eq!(
+            graph_cursor(true, false, false),
+            GraphCursor::OpenHand,
+            "a node, including its label, uses an open hand"
+        );
+        assert_eq!(
+            graph_cursor(true, true, false),
+            GraphCursor::ClosedHand,
+            "dragging a node uses a closed hand"
+        );
+        assert_eq!(
+            graph_cursor(false, false, false),
+            GraphCursor::Arrow,
+            "empty space uses an arrow"
+        );
+        assert_eq!(
+            graph_cursor(false, false, true),
+            GraphCursor::ClosedHand,
+            "panning empty space uses a closed hand"
+        );
+    }
+
+    #[test]
+    fn a_visible_label_outside_the_node_uses_the_open_hand() {
+        let mut board = GraphBoard::from_graph(&sample(65));
+        board.char_w = crate::graph_layout::CHAR_W;
+        board.fit_to(1100.0, 760.0);
+        let paint = board.paint("");
+        let mut checked = 0;
+        for (index, node) in paint.nodes.iter().enumerate() {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let radius = GraphBoard::hit_radius(board.nodes[index].radius, board.zoom);
+            let points = [
+                (label.x + 2.0, label.y + label.h / 2.0),
+                (label.x + label.w / 2.0, label.y + label.h / 2.0),
+                (label.x + label.w - 2.0, label.y + label.h / 2.0),
+            ];
+            for (sx, sy) in points {
+                let distance = (node.x - sx).hypot(node.y - sy);
+                if distance <= radius {
+                    continue;
+                }
+                assert_eq!(
+                    board.node_at(sx, sy),
+                    Some(node.path.as_str()),
+                    "label {:?} at {sx},{sy} should count as the node",
+                    label.text
+                );
+                assert_eq!(
+                    graph_cursor(board.node_at(sx, sy).is_some(), false, false),
+                    GraphCursor::OpenHand,
+                    "label {:?} should use an open hand",
+                    label.text
+                );
+                checked += 1;
+                break;
+            }
+        }
+        assert!(
+            checked > 0,
+            "the fitted graph should show a label outside its node circle"
+        );
+    }
+
+    #[test]
+    fn dragging_a_hub_leaves_linked_notes_where_they_were() {
+        let mut nodes = vec![GraphNode {
+            path: "hub.md".into(),
+            title: "Hub".into(),
+            folder: "projects".into(),
+            tags: Vec::new(),
+        }];
+        let mut edges = Vec::new();
+        for index in 0..8 {
+            nodes.push(GraphNode {
+                path: format!("leaf/{index}.md"),
+                title: format!("Leaf {index}"),
+                folder: "projects".into(),
+                tags: Vec::new(),
+            });
+            edges.push(GraphEdge {
+                src: "hub.md".into(),
+                dst: format!("leaf/{index}.md"),
+                count: 1,
+            });
+        }
+        nodes.push(GraphNode {
+            path: "other.md".into(),
+            title: "Other".into(),
+            folder: "notes".into(),
+            tags: Vec::new(),
+        });
+        let mut board = GraphBoard::from_graph(&NoteGraph { nodes, edges });
+        board.fit_to(1100.0, 760.0);
+        let before: Vec<(String, f32, f32)> = board
+            .nodes
+            .iter()
+            .map(|node| (node.path.clone(), node.x, node.y))
+            .collect();
+        let hub_before = board
+            .nodes
+            .iter()
+            .find(|node| node.path == "hub.md")
+            .map(|node| (node.x, node.y))
+            .unwrap();
+        board.move_node_screen("hub.md", 80.0, -60.0);
+        let hub_after = board
+            .nodes
+            .iter()
+            .find(|node| node.path == "hub.md")
+            .map(|node| (node.x, node.y))
+            .unwrap();
+        assert_ne!(hub_after, hub_before);
+        for (path, x, y) in before {
+            if path == "hub.md" {
+                continue;
+            }
+            let node = board.nodes.iter().find(|node| node.path == path).unwrap();
+            assert_eq!((node.x, node.y), (x, y), "{path} moved with the hub");
+        }
+    }
+
+    #[test]
+    fn moving_a_node_leaves_the_others_still_and_pins_it() {
+        let mut board = GraphBoard::from_graph(&linked());
+        let other = (board.nodes[1].x, board.nodes[1].y);
+        board.move_node_world("notes/a.md", 40.0, -12.0);
+        board.pin_path("notes/a.md");
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), (40.0, -12.0));
+        assert_eq!((board.nodes[1].x, board.nodes[1].y), other);
+        assert!(board.pinned.contains("notes/a.md"));
+        board.select_step(1);
+        assert_eq!(board.selected.as_deref(), Some("notes/a.md"));
+        board.select_step(1);
+        assert_eq!(board.selected.as_deref(), Some("projects/b.md"));
+        board.select_step(-1);
+        assert_eq!(board.selected.as_deref(), Some("notes/a.md"));
+    }
+
+    #[test]
     fn selecting_a_node_keeps_the_layout_and_readable_labels() {
         let mut board = GraphBoard::from_graph(&sample(24));
         board.fit_to(1100.0, 760.0);
         let before: Vec<(f32, f32)> = board.nodes.iter().map(|node| (node.x, node.y)).collect();
         let zoom = board.zoom;
-        board.selected = Some(board.nodes[0].path.clone());
+        board.select_step(1);
         let after: Vec<(f32, f32)> = board.nodes.iter().map(|node| (node.x, node.y)).collect();
         assert_eq!(before, after);
         assert_eq!(board.zoom, zoom);
