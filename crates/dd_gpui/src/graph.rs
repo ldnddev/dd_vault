@@ -1303,6 +1303,64 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_hub_leaves_linked_notes_where_they_were() {
+        let mut nodes = vec![GraphNode {
+            path: "hub.md".into(),
+            title: "Hub".into(),
+            folder: "projects".into(),
+            tags: Vec::new(),
+        }];
+        let mut edges = Vec::new();
+        for index in 0..8 {
+            nodes.push(GraphNode {
+                path: format!("leaf/{index}.md"),
+                title: format!("Leaf {index}"),
+                folder: "projects".into(),
+                tags: Vec::new(),
+            });
+            edges.push(GraphEdge {
+                src: "hub.md".into(),
+                dst: format!("leaf/{index}.md"),
+                count: 1,
+            });
+        }
+        nodes.push(GraphNode {
+            path: "other.md".into(),
+            title: "Other".into(),
+            folder: "notes".into(),
+            tags: Vec::new(),
+        });
+        let mut board = GraphBoard::from_graph(&NoteGraph { nodes, edges });
+        board.fit_to(1100.0, 760.0);
+        let before: Vec<(String, f32, f32)> = board
+            .nodes
+            .iter()
+            .map(|node| (node.path.clone(), node.x, node.y))
+            .collect();
+        let hub_before = board
+            .nodes
+            .iter()
+            .find(|node| node.path == "hub.md")
+            .map(|node| (node.x, node.y))
+            .unwrap();
+        board.move_node_screen("hub.md", 80.0, -60.0);
+        let hub_after = board
+            .nodes
+            .iter()
+            .find(|node| node.path == "hub.md")
+            .map(|node| (node.x, node.y))
+            .unwrap();
+        assert_ne!(hub_after, hub_before);
+        for (path, x, y) in before {
+            if path == "hub.md" {
+                continue;
+            }
+            let node = board.nodes.iter().find(|node| node.path == path).unwrap();
+            assert_eq!((node.x, node.y), (x, y), "{path} moved with the hub");
+        }
+    }
+
+    #[test]
     fn moving_a_node_leaves_the_others_still_and_pins_it() {
         let mut board = GraphBoard::from_graph(&linked());
         let other = (board.nodes[1].x, board.nodes[1].y);
