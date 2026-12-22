@@ -9706,6 +9706,15 @@ fn line_hit(entity: Entity<Shell>, slot: LineSlot, prefix: usize) -> gpui::Div {
     )
 }
 
+fn mix_rgb(from: u32, toward: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let start = ((from >> shift) & 0xff) as f32;
+        let end = ((toward >> shift) & 0xff) as f32;
+        (start + (end - start) * amount).round().clamp(0.0, 255.0) as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
 fn graph_panel(
     theme: &GuiTheme,
     paint: &crate::graph::GraphPaint,
@@ -9743,7 +9752,7 @@ fn graph_panel(
     }
     let edge_idle = theme.border_active;
     let edge_hot = theme.links;
-    let edge_dim = theme.border_default;
+    let edge_dim = mix_rgb(theme.border_default, theme.modal_background, 0.62);
     let hover_on = paint.panel_title.is_some();
     let segments = paint.edges.clone();
     layer = layer.child(
@@ -9751,7 +9760,7 @@ fn graph_panel(
             move |_bounds, _window, _cx| segments,
             move |bounds, segments, window, _cx| {
                 for segment in segments {
-                    let width = if segment.hot { 1.25 } else { 1.0 };
+                    let width = if segment.hot { 2.0 } else { 1.0 };
                     let color = if hover_on && !segment.hot {
                         edge_dim
                     } else if segment.hot {
@@ -9774,14 +9783,16 @@ fn graph_panel(
     for node in &paint.nodes {
         let diameter = (node.radius * 2.0).max(1.0);
         let fill = if node.hot {
-            theme.links
+            mix_rgb(theme.links, theme.text_primary, 0.28)
         } else if node.dim {
-            theme.text_disabled
+            mix_rgb(theme.links, theme.modal_background, 0.72)
         } else {
             theme.links
         };
         let border = if node.hot {
-            theme.border_active
+            theme.text_active_focus
+        } else if node.dim {
+            mix_rgb(theme.border_default, theme.modal_background, 0.55)
         } else {
             theme.border_default
         };
@@ -9830,7 +9841,7 @@ fn graph_panel(
             .absolute()
             .top(px(36.))
             .right(px(12.))
-            .w(px(220.))
+            .w(px(crate::graph::PANEL_W))
             .overflow_hidden()
             .px(px(8.))
             .py(px(6.))
@@ -9843,28 +9854,23 @@ fn graph_panel(
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_color(rgb(theme.modal_header))
-                    .child(format!(
-                        "{}  ·  {}",
-                        crate::graph_layout::shorten_to(title, 22),
-                        paint.panel_links.len()
-                    )),
+                    .child(title.clone()),
             );
-        let shown = paint.panel_links.len().min(8);
-        for (_, link_title) in paint.panel_links.iter().take(shown) {
+        for (_, link_title) in paint.panel_links.iter().take(paint.panel_shown) {
             panel = panel.child(
                 div()
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_color(rgb(theme.text_primary))
-                    .child(crate::graph_layout::shorten_to(link_title, 22)),
+                    .child(crate::graph_layout::shorten_to(link_title, 32)),
             );
         }
-        if paint.panel_links.len() > shown {
+        if paint.panel_more > 0 {
             panel = panel.child(
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(theme.text_secondary))
-                    .child(format!("{} more", paint.panel_links.len() - shown)),
+                    .child(format!("{} more", paint.panel_more)),
             );
         }
         layer = layer.child(panel);

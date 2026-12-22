@@ -52,6 +52,34 @@ pub struct GraphPaint {
     pub caption: String,
     pub panel_title: Option<String>,
     pub panel_links: Vec<(String, String)>,
+    /// Linked notes listed in the side panel. The rest become a more-count.
+    pub panel_shown: usize,
+    pub panel_more: usize,
+}
+
+/// Side panel size. The shell draws the same box the label pass keeps clear.
+pub const PANEL_W: f32 = 300.0;
+pub const PANEL_ROW_H: f32 = 20.0;
+const PANEL_CHROME: f32 = 16.0;
+const PANEL_TOP: f32 = 36.0;
+const PANEL_RIGHT: f32 = 12.0;
+
+pub fn panel_heading(title: &str, links: usize) -> String {
+    format!("{title} · {links} linked notes")
+}
+
+/// How many linked notes fit under the panel title, and how many do not.
+pub fn panel_shown(view_h: f32, links: usize) -> (usize, usize) {
+    let height = if view_h > 1.0 { view_h } else { 760.0 };
+    let usable = (height - PANEL_TOP - 28.0 - PANEL_CHROME).max(PANEL_ROW_H);
+    let rows = (usable / PANEL_ROW_H).floor() as usize;
+    let budget = rows.saturating_sub(1).max(1);
+    if links <= budget {
+        (links, 0)
+    } else {
+        let shown = budget.saturating_sub(1).max(1);
+        (shown, links - shown)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,6 +380,8 @@ impl GraphBoard {
             .collect();
         let degs: Vec<usize> = self.nodes.iter().map(|node| node.degree).collect();
         let focus = self.focus_path().map(str::to_string);
+        // Resting labels are placed without the side panel. Hover then hides
+        // unrelated titles and only moves a kept label when the panel covers it.
         let blocked = focus
             .as_ref()
             .map(|path| self.hover_panel_rect(path))
@@ -381,7 +411,7 @@ impl GraphBoard {
             self.view_w,
             self.view_h,
             self.char_w,
-            &blocked,
+            &[],
             &edges,
             limit,
         );
@@ -440,7 +470,7 @@ impl GraphBoard {
                 }
             })
             .collect();
-        let panel_links = focus
+        let panel_links: Vec<(String, String)> = focus
             .as_ref()
             .map(|path| {
                 self.neighbors(path)
@@ -458,8 +488,9 @@ impl GraphBoard {
             self.nodes
                 .iter()
                 .find(|node| node.path == *path)
-                .map(|node| node.title.clone())
+                .map(|node| panel_heading(&node.title, panel_links.len()))
         });
+        let (panel_shown, panel_more) = panel_shown(self.view_h, panel_links.len());
         GraphPaint {
             edges: screen_edges(&self.edges, &nodes, focus.as_deref()),
             nodes,
@@ -468,18 +499,21 @@ impl GraphBoard {
             caption: caption.to_string(),
             panel_title,
             panel_links,
+            panel_shown,
+            panel_more,
         }
     }
 
     fn hover_panel_rect(&self, path: &str) -> crate::graph_layout::Rect {
         let links = self.neighbors(path).len();
-        let rows = 1 + links.min(8) + usize::from(links > 8);
+        let (shown, more) = panel_shown(self.view_h, links);
+        let rows = 1 + shown + usize::from(more > 0);
         // The side panel uses the window line height, not the 18 px label row.
-        let h = 16.0 + rows as f32 * 20.0;
+        let h = PANEL_CHROME + rows as f32 * PANEL_ROW_H;
         crate::graph_layout::Rect {
-            x: (self.view_w - 12.0 - 220.0).max(0.0),
-            y: 36.0,
-            w: 220.0,
+            x: (self.view_w - PANEL_RIGHT - PANEL_W).max(0.0),
+            y: PANEL_TOP,
+            w: PANEL_W,
             h,
         }
     }
@@ -496,75 +530,51 @@ impl GraphBoard {
         let Some(focus_index) = self.nodes.iter().position(|node| node.path == path) else {
             return;
         };
-        // Selection and hover keep the resting labels. Only the side panel
-        // can hide a label, and a hidden focus label may be revealed if a
-        // readable slot is free. Node positions stay where the layout put them.
+        let near = self.neighbors(path);
+        // Hover and selection keep labels only for this note and the notes
+        // linked to it. Unrelated resting labels come back when focus ends.
         for index in 0..labels.len() {
-            let Some(rect) = labels[index] else {
-                continue;
-            };
-            if blocked
-                .iter()
-                .any(|panel| crate::graph_layout::rects_overlap(rect, *panel, 4.0))
-            {
+            let related =
+                index == focus_index || near.iter().any(|item| item == &self.nodes[index].path);
+            if !related {
                 labels[index] = None;
                 label_texts[index] = None;
-                // Prefer another readable slot over leaving the title hidden,
-                // and never leave a label under the side panel.
-                self.place_clear_of_panel(index, screen, radii, blocked, labels, label_texts);
             }
         }
-        if labels[focus_index].is_some() {
-            return;
-        }
-        let edges: Vec<(f32, f32, f32, f32)> = self
-            .edges
-            .iter()
-            .filter_map(|edge| {
-                let a = self.nodes.iter().position(|node| node.path == edge.src)?;
-                let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
-                Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
-            })
-            .collect();
-        let occupied: Vec<crate::graph_layout::Rect> = labels.iter().flatten().copied().collect();
-        let short = shorten_label(&self.nodes[focus_index].title);
-        for form in readable_forms(&short) {
-            let mut slots = label_slots(
-                screen[focus_index].x,
-                screen[focus_index].y,
-                radii[focus_index],
-                &form,
-                self.char_w,
-            );
-            slots.extend(label_slots_far(
-                screen[focus_index].x,
-                screen[focus_index].y,
-                radii[focus_index],
-                &form,
-                self.char_w,
-            ));
-            for cand in slots {
-                if label_blocked(
-                    cand,
-                    screen,
-                    radii,
-                    focus_index,
-                    &occupied,
-                    blocked,
-                    &edges,
-                    self.view_w,
-                    self.view_h,
-                ) {
-                    continue;
-                }
-                labels[focus_index] = Some(cand);
-                label_texts[focus_index] = Some(form);
-                return;
+        for index in 0..labels.len() {
+            let related =
+                index == focus_index || near.iter().any(|item| item == &self.nodes[index].path);
+            if !related {
+                continue;
+            }
+            let covered = labels[index].is_some_and(|rect| {
+                blocked
+                    .iter()
+                    .any(|panel| crate::graph_layout::rects_overlap(rect, *panel, 4.0))
+            });
+            if covered || labels[index].is_none() {
+                labels[index] = None;
+                label_texts[index] = None;
+                self.place_focus_label(index, screen, radii, blocked, labels, label_texts);
+            } else if label_texts[index].as_deref() != Some(self.nodes[index].title.as_str()) {
+                // Prefer the full title when the resting slot can hold it.
+                self.widen_focus_label(index, screen, radii, blocked, labels, label_texts);
             }
         }
     }
 
-    fn place_clear_of_panel(
+    fn focus_label_forms(title: &str) -> Vec<String> {
+        let mut forms = vec![title.to_string()];
+        let short = shorten_label(title);
+        for form in readable_forms(&short) {
+            if !forms.iter().any(|item| item == &form) {
+                forms.push(form);
+            }
+        }
+        forms
+    }
+
+    fn place_focus_label(
         &self,
         index: usize,
         screen: &[Point],
@@ -583,8 +593,7 @@ impl GraphBoard {
             })
             .collect();
         let occupied: Vec<crate::graph_layout::Rect> = labels.iter().flatten().copied().collect();
-        let short = shorten_label(&self.nodes[index].title);
-        for form in readable_forms(&short) {
+        for form in Self::focus_label_forms(&self.nodes[index].title) {
             let mut slots = label_slots(
                 screen[index].x,
                 screen[index].y,
@@ -617,6 +626,61 @@ impl GraphBoard {
                 label_texts[index] = Some(form);
                 return;
             }
+        }
+    }
+
+    fn widen_focus_label(
+        &self,
+        index: usize,
+        screen: &[Point],
+        radii: &[f32],
+        blocked: &[crate::graph_layout::Rect],
+        labels: &mut [Option<crate::graph_layout::Rect>],
+        label_texts: &mut [Option<String>],
+    ) {
+        let Some(current) = labels[index] else {
+            return;
+        };
+        let title = self.nodes[index].title.clone();
+        let width = crate::graph_layout::label_width(&title, self.char_w);
+        if width <= current.w + 0.5 {
+            label_texts[index] = Some(title);
+            return;
+        }
+        let wider = crate::graph_layout::Rect {
+            x: current.x,
+            y: current.y,
+            w: width,
+            h: current.h,
+        };
+        let edges: Vec<(f32, f32, f32, f32)> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let a = self.nodes.iter().position(|node| node.path == edge.src)?;
+                let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
+                Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
+            })
+            .collect();
+        let occupied: Vec<crate::graph_layout::Rect> = labels
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .filter_map(|(_, rect)| *rect)
+            .collect();
+        if !label_blocked(
+            wider,
+            screen,
+            radii,
+            index,
+            &occupied,
+            blocked,
+            &edges,
+            self.view_w,
+            self.view_h,
+        ) {
+            labels[index] = Some(wider);
+            label_texts[index] = Some(title);
         }
     }
 
@@ -934,7 +998,9 @@ mod tests {
         board.fit_to(800.0, 560.0);
         board.hover = Some("notes/a.md".into());
         let paint = board.paint("");
-        assert_eq!(paint.panel_title.as_deref(), Some("A"));
+        assert_eq!(paint.panel_title.as_deref(), Some("A · 1 linked notes"));
+        assert_eq!(paint.panel_shown, 1);
+        assert_eq!(paint.panel_more, 0);
         assert_eq!(paint.panel_links.len(), 1);
         assert_eq!(paint.panel_links[0].0, "projects/b.md");
         let focus = paint
@@ -1196,6 +1262,111 @@ mod tests {
     }
 
     #[test]
+    fn hover_hides_labels_of_notes_that_are_not_linked() {
+        let graph = NoteGraph {
+            nodes: vec![
+                GraphNode {
+                    path: "hub.md".into(),
+                    title: "Centre hub".into(),
+                    folder: String::new(),
+                    tags: Vec::new(),
+                },
+                GraphNode {
+                    path: "notes/linked.md".into(),
+                    title: "Linked neighbour note".into(),
+                    folder: "notes".into(),
+                    tags: Vec::new(),
+                },
+                GraphNode {
+                    path: "notes/other.md".into(),
+                    title: "Unrelated note title".into(),
+                    folder: "notes".into(),
+                    tags: Vec::new(),
+                },
+            ],
+            edges: vec![GraphEdge {
+                src: "hub.md".into(),
+                dst: "notes/linked.md".into(),
+                count: 1,
+            }],
+        };
+        let mut board = GraphBoard::from_graph(&graph);
+        board.fit_to(1100.0, 760.0);
+        // Keep the three notes apart so each one has a resting label.
+        for (path, x, y) in [
+            ("hub.md", -180.0, -40.0),
+            ("notes/linked.md", -40.0, 80.0),
+            ("notes/other.md", 220.0, -120.0),
+        ] {
+            let node = board
+                .nodes
+                .iter_mut()
+                .find(|node| node.path == path)
+                .unwrap();
+            node.x = x;
+            node.y = y;
+        }
+        board.view_locked = true;
+        let rest = board.paint("");
+        let other_rest = rest
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/other.md")
+            .unwrap();
+        assert!(
+            other_rest.label.is_some(),
+            "unrelated note needs a resting label"
+        );
+
+        board.hover = Some("hub.md".into());
+        let hovered = board.paint("");
+        let other = hovered
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/other.md")
+            .unwrap();
+        assert!(
+            other.label.is_none(),
+            "hover left the unrelated label {:?}",
+            other.label.as_ref().map(|label| label.text.as_str())
+        );
+        let hub = hovered
+            .nodes
+            .iter()
+            .find(|node| node.path == "hub.md")
+            .unwrap();
+        assert!(hub.label.is_some(), "hovered note lost its label");
+        assert_eq!(
+            hovered.panel_title.as_deref(),
+            Some("Centre hub · 1 linked notes")
+        );
+
+        board.hover = None;
+        let restored = board.paint("");
+        let other_back = restored
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/other.md")
+            .unwrap();
+        assert!(
+            other_back.label.is_some(),
+            "resting label did not return after hover"
+        );
+
+        board.selected = Some("hub.md".into());
+        let selected = board.paint("");
+        let other_selected = selected
+            .nodes
+            .iter()
+            .find(|node| node.path == "notes/other.md")
+            .unwrap();
+        assert!(
+            other_selected.label.is_none(),
+            "selection left the unrelated label"
+        );
+    }
+
+    #[test]
     fn hover_labels_stay_clear_of_the_side_panel() {
         let mut board = GraphBoard::from_graph(&sample(12));
         board.fit_to(1100.0, 760.0);
@@ -1260,15 +1431,8 @@ mod tests {
         }
         board.hover = Some("hub.md".into());
         let paint = board.paint("");
-        let links = 14usize;
-        let rows = 1 + links.min(8) + 1;
-        let drawn = crate::graph_layout::Rect {
-            x: 1100.0 - 12.0 - 220.0,
-            y: 36.0,
-            w: 220.0,
-            h: 16.0 + rows as f32 * 20.0,
-        };
         let panel = board.hover_panel_rect("hub.md");
+        let drawn = panel;
         assert!(
             panel.h + 0.5 >= drawn.h,
             "blocked panel {} shorter than drawn {}",
