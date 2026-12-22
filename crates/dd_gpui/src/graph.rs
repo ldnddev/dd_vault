@@ -59,6 +59,25 @@ pub struct GraphPaint {
     pub panel_more: usize,
 }
 
+/// Pointer shape for the desktop graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphCursor {
+    Arrow,
+    OpenHand,
+    ClosedHand,
+}
+
+/// Open hand over a node, closed hand while dragging or panning, arrow otherwise.
+pub fn graph_cursor(over_node: bool, dragging_node: bool, panning: bool) -> GraphCursor {
+    if dragging_node || panning {
+        GraphCursor::ClosedHand
+    } else if over_node {
+        GraphCursor::OpenHand
+    } else {
+        GraphCursor::Arrow
+    }
+}
+
 /// Side panel size. The shell draws the same box the label pass keeps clear.
 pub const PANEL_W: f32 = 300.0;
 pub const PANEL_ROW_H: f32 = 20.0;
@@ -1300,6 +1319,74 @@ mod tests {
         board.cancel_node_drag("notes/a.md", pinned_at);
         assert_eq!((board.nodes[0].x, board.nodes[0].y), pinned_at);
         assert!(board.pinned.contains("notes/a.md"));
+    }
+
+    #[test]
+    fn graph_cursor_follows_the_pointer_and_the_drag() {
+        assert_eq!(
+            graph_cursor(true, false, false),
+            GraphCursor::OpenHand,
+            "a node, including its label, uses an open hand"
+        );
+        assert_eq!(
+            graph_cursor(true, true, false),
+            GraphCursor::ClosedHand,
+            "dragging a node uses a closed hand"
+        );
+        assert_eq!(
+            graph_cursor(false, false, false),
+            GraphCursor::Arrow,
+            "empty space uses an arrow"
+        );
+        assert_eq!(
+            graph_cursor(false, false, true),
+            GraphCursor::ClosedHand,
+            "panning empty space uses a closed hand"
+        );
+    }
+
+    #[test]
+    fn a_visible_label_outside_the_node_uses_the_open_hand() {
+        let mut board = GraphBoard::from_graph(&sample(65));
+        board.char_w = crate::graph_layout::CHAR_W;
+        board.fit_to(1100.0, 760.0);
+        let paint = board.paint("");
+        let mut checked = 0;
+        for (index, node) in paint.nodes.iter().enumerate() {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let radius = GraphBoard::hit_radius(board.nodes[index].radius, board.zoom);
+            let points = [
+                (label.x + 2.0, label.y + label.h / 2.0),
+                (label.x + label.w / 2.0, label.y + label.h / 2.0),
+                (label.x + label.w - 2.0, label.y + label.h / 2.0),
+            ];
+            for (sx, sy) in points {
+                let distance = (node.x - sx).hypot(node.y - sy);
+                if distance <= radius {
+                    continue;
+                }
+                assert_eq!(
+                    board.node_at(sx, sy),
+                    Some(node.path.as_str()),
+                    "label {:?} at {sx},{sy} should count as the node",
+                    label.text
+                );
+                assert_eq!(
+                    graph_cursor(board.node_at(sx, sy).is_some(), false, false),
+                    GraphCursor::OpenHand,
+                    "label {:?} should use an open hand",
+                    label.text
+                );
+                checked += 1;
+                break;
+            }
+        }
+        assert!(
+            checked > 0,
+            "the fitted graph should show a label outside its node circle"
+        );
     }
 
     #[test]

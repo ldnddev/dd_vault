@@ -556,6 +556,7 @@ struct Frame {
     confirm_buttons: Vec<ConfirmButton>,
     overlay: Option<OverlayView>,
     graph: Option<crate::graph::GraphPaint>,
+    graph_cursor: crate::graph::GraphCursor,
     ai_float: Option<AiPaint>,
     help: Option<Vec<String>>,
     theme_panel: Option<AppearanceView>,
@@ -1024,6 +1025,7 @@ impl Shell {
             confirm_buttons,
             overlay,
             graph: self.graph_paint(),
+            graph_cursor: self.graph_cursor(),
             ai_float,
             help,
             theme_panel,
@@ -5910,6 +5912,23 @@ impl Shell {
         }
     }
 
+    fn graph_cursor(&self) -> crate::graph::GraphCursor {
+        let dragging_node = self
+            .graph_press
+            .as_ref()
+            .is_some_and(|press| press.moved && press.hit.is_some());
+        let panning = self
+            .graph_press
+            .as_ref()
+            .is_some_and(|press| press.moved && press.hit.is_none());
+        let over_node = match &self.overlay {
+            Some(Overlay::Graph { board, .. }) => board.hover.is_some(),
+            None => false,
+            Some(_) => false,
+        };
+        crate::graph::graph_cursor(over_node, dragging_node, panning)
+    }
+
     fn graph_mouse_down(&mut self, event: &MouseDownEvent) -> bool {
         let Some(Overlay::Graph { board, .. }) = &self.overlay else {
             return false;
@@ -8434,6 +8453,7 @@ impl Render for Shell {
                 this.child(graph_panel(
                     &theme,
                     frame.graph.as_ref().unwrap(),
+                    frame.graph_cursor,
                     entity.clone(),
                 ))
             })
@@ -9954,11 +9974,18 @@ fn mix_rgb(from: u32, toward: u32, amount: f32) -> u32 {
 fn graph_panel(
     theme: &GuiTheme,
     paint: &crate::graph::GraphPaint,
+    cursor: crate::graph::GraphCursor,
     _entity: Entity<Shell>,
 ) -> gpui::Div {
+    let cursor = match cursor {
+        crate::graph::GraphCursor::OpenHand => gpui::CursorStyle::OpenHand,
+        crate::graph::GraphCursor::ClosedHand => gpui::CursorStyle::ClosedHand,
+        crate::graph::GraphCursor::Arrow => gpui::CursorStyle::Arrow,
+    };
     let mut layer = div()
         .absolute()
         .inset(px(0.))
+        .cursor(cursor)
         .bg(rgb(theme.modal_background))
         .child(
             div()
