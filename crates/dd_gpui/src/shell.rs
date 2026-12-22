@@ -1823,9 +1823,9 @@ impl Shell {
             Some(Overlay::Notice { .. }) => Some("Esc close"),
             Some(Overlay::MoveTo { .. }) => Some("↑↓ choose    Enter move    Esc cancel"),
             Some(Overlay::FileMenu { .. }) => Some("Enter move    Esc cancel"),
-            Some(Overlay::Graph { .. }) => {
-                Some("drag pan    wheel zoom    click open    f folder    t tag    L local    Esc")
-            }
+            Some(Overlay::Graph { .. }) => Some(
+                "drag node move    drag empty pan    0 fit    wheel zoom at pointer    click open    P pin    Esc",
+            ),
             None => None,
         }
     }
@@ -5796,7 +5796,9 @@ impl Shell {
     fn fit_graph_view(&mut self, window: &Window) {
         let width = window.viewport_size().width / px(1.);
         let height = window.viewport_size().height / px(1.);
+        let char_w = (self.char_w / px(1.)).max(crate::graph_layout::CHAR_W);
         if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+            board.char_w = char_w;
             board.ensure_fit(width, height);
         }
     }
@@ -9889,9 +9891,12 @@ fn graph_panel(
                 .absolute()
                 .top(px(8.))
                 .left(px(12.))
+                .right(px(12.))
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_color(rgb(theme.modal_header))
                 .child(format!(
-                    "Graph  {}    {}    zoom {:.2}    drag pan    wheel zoom    click open    0 fit    Esc",
+                    "Graph  {} notes    {}    zoom {:.2}",
                     paint.nodes.len(),
                     paint.caption,
                     paint.zoom
@@ -10011,6 +10016,8 @@ fn graph_panel(
                     .absolute()
                     .left(px(label.x))
                     .top(px(label.y))
+                    .whitespace_nowrap()
+                    .text_size(px(14.))
                     .text_color(rgb(color))
                     .child(label.text.clone()),
             );
@@ -10021,8 +10028,7 @@ fn graph_panel(
             .absolute()
             .top(px(36.))
             .right(px(12.))
-            .w(px(260.))
-            .max_h(px(420.))
+            .w(px(220.))
             .overflow_hidden()
             .px(px(8.))
             .py(px(6.))
@@ -10030,15 +10036,33 @@ fn graph_panel(
             .border_1()
             .border_color(rgb(theme.border_active))
             .rounded(px(2.))
-            .child(div().text_color(rgb(theme.modal_header)).child(format!(
-                "{title}  ·  {} linked notes",
-                paint.panel_links.len()
-            )));
-        for (_, link_title) in &paint.panel_links {
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_color(rgb(theme.modal_header))
+                    .child(format!(
+                        "{}  ·  {}",
+                        crate::graph_layout::shorten_label(title),
+                        paint.panel_links.len()
+                    )),
+            );
+        let shown = paint.panel_links.len().min(8);
+        for (_, link_title) in paint.panel_links.iter().take(shown) {
             panel = panel.child(
                 div()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .text_color(rgb(theme.text_primary))
-                    .child(link_title.clone()),
+                    .child(crate::graph_layout::shorten_label(link_title)),
+            );
+        }
+        if paint.panel_links.len() > shown {
+            panel = panel.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(format!("{} more", paint.panel_links.len() - shown)),
             );
         }
         layer = layer.child(panel);
