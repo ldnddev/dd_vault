@@ -567,74 +567,67 @@ impl GraphBoard {
         let Some(focus_index) = self.nodes.iter().position(|node| node.path == path) else {
             return;
         };
-        let mut order = vec![focus_index];
-        for neighbor in self.neighbors(path) {
-            if let Some(index) = self.nodes.iter().position(|node| node.path == neighbor) {
-                order.push(index);
+        // Selection and hover keep the resting labels. Only the side panel
+        // can hide a label, and a hidden focus label may be revealed if a
+        // readable slot is free. Node positions stay where the layout put them.
+        for index in 0..labels.len() {
+            let Some(rect) = labels[index] else {
+                continue;
+            };
+            if blocked
+                .iter()
+                .any(|panel| crate::graph_layout::rects_overlap(rect, *panel, 4.0))
+            {
+                labels[index] = None;
+                label_texts[index] = None;
             }
         }
-        for index in &order {
-            labels[*index] = None;
-            label_texts[*index] = None;
+        if labels[focus_index].is_some() {
+            return;
         }
-        let mut occupied: Vec<crate::graph_layout::Rect> =
-            labels.iter().flatten().copied().collect();
-        for index in order {
-            let short = shorten_label(&self.nodes[index].title);
-            let forms = if index == focus_index {
-                let mut forms = vec![self.nodes[index].title.clone()];
-                for form in readable_forms(&short) {
-                    if !forms.iter().any(|item| item == &form) {
-                        forms.push(form);
-                    }
+        let edges: Vec<(f32, f32, f32, f32)> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let a = self.nodes.iter().position(|node| node.path == edge.src)?;
+                let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
+                Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
+            })
+            .collect();
+        let occupied: Vec<crate::graph_layout::Rect> = labels.iter().flatten().copied().collect();
+        let short = shorten_label(&self.nodes[focus_index].title);
+        for form in readable_forms(&short) {
+            let mut slots = label_slots(
+                screen[focus_index].x,
+                screen[focus_index].y,
+                radii[focus_index],
+                &form,
+                self.char_w,
+            );
+            slots.extend(label_slots_far(
+                screen[focus_index].x,
+                screen[focus_index].y,
+                radii[focus_index],
+                &form,
+                self.char_w,
+            ));
+            for cand in slots {
+                if label_blocked(
+                    cand,
+                    screen,
+                    radii,
+                    focus_index,
+                    &occupied,
+                    blocked,
+                    &edges,
+                    self.view_w,
+                    self.view_h,
+                ) {
+                    continue;
                 }
-                forms
-            } else {
-                readable_forms(&short)
-            };
-            let edges: Vec<(f32, f32, f32, f32)> = self
-                .edges
-                .iter()
-                .filter_map(|edge| {
-                    let a = self.nodes.iter().position(|node| node.path == edge.src)?;
-                    let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
-                    Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
-                })
-                .collect();
-            'forms: for form in forms {
-                let mut slots = label_slots(
-                    screen[index].x,
-                    screen[index].y,
-                    radii[index],
-                    &form,
-                    self.char_w,
-                );
-                slots.extend(label_slots_far(
-                    screen[index].x,
-                    screen[index].y,
-                    radii[index],
-                    &form,
-                    self.char_w,
-                ));
-                for cand in slots {
-                    if label_blocked(
-                        cand,
-                        screen,
-                        radii,
-                        index,
-                        &occupied,
-                        blocked,
-                        &edges,
-                        self.view_w,
-                        self.view_h,
-                    ) {
-                        continue;
-                    }
-                    labels[index] = Some(cand);
-                    label_texts[index] = Some(form);
-                    occupied.push(cand);
-                    break 'forms;
-                }
+                labels[focus_index] = Some(cand);
+                label_texts[focus_index] = Some(form);
+                return;
             }
         }
     }
@@ -1042,6 +1035,13 @@ mod tests {
             "{forms:?}"
         );
         assert!(forms[0].chars().count() <= 28, "{}", forms[0]);
+        assert!(
+            forms
+                .iter()
+                .filter(|form| form.ends_with('…'))
+                .all(|form| form.trim_end_matches('…').chars().count() >= 12),
+            "{forms:?}"
+        );
 
         let graph = NoteGraph {
             nodes: (0..24)
@@ -1088,14 +1088,11 @@ mod tests {
             let Some(label) = &node.label else {
                 continue;
             };
-            let shortened = label.text.ends_with('…');
-            if shortened {
-                assert!(
-                    label.text.chars().count() >= 12,
-                    "{} shortened too far",
-                    label.text
-                );
-            }
+            assert!(
+                crate::graph_layout::label_is_readable(&label.text, &node.title),
+                "{} shortened too far",
+                label.text
+            );
             let rect = crate::graph_layout::Rect {
                 x: label.x,
                 y: label.y,
@@ -1129,6 +1126,42 @@ mod tests {
         assert_eq!(board.selected.as_deref(), Some("projects/b.md"));
         board.select_step(-1);
         assert_eq!(board.selected.as_deref(), Some("notes/a.md"));
+    }
+
+    #[test]
+    fn selecting_a_node_keeps_the_layout_and_readable_labels() {
+        let mut board = GraphBoard::from_graph(&sample(24));
+        board.fit_to(1100.0, 760.0);
+        let before: Vec<(f32, f32)> = board.nodes.iter().map(|node| (node.x, node.y)).collect();
+        let zoom = board.zoom;
+        board.select_step(1);
+        let after: Vec<(f32, f32)> = board.nodes.iter().map(|node| (node.x, node.y)).collect();
+        assert_eq!(before, after);
+        assert_eq!(board.zoom, zoom);
+        let paint = board.paint("");
+        for node in &paint.nodes {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            assert!(
+                crate::graph_layout::label_is_readable(&label.text, &node.title),
+                "{}",
+                label.text
+            );
+        }
+        board.pan(40.0, -24.0);
+        let panned: Vec<(f32, f32)> = board.nodes.iter().map(|node| (node.x, node.y)).collect();
+        assert_eq!(before, panned);
+        for node in board.paint("").nodes {
+            let Some(label) = node.label else {
+                continue;
+            };
+            assert!(
+                crate::graph_layout::label_is_readable(&label.text, &node.title),
+                "{}",
+                label.text
+            );
+        }
     }
 
     #[test]

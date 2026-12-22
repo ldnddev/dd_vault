@@ -5,7 +5,8 @@ use dd_vault_core::{GraphEdge, GraphNode};
 pub const MIN_DIAMETER: f32 = 18.0;
 pub const MAX_DIAMETER: f32 = 26.0;
 pub const LABEL_LIMIT: usize = 28;
-/// Shortened labels stay at least this long. A full title may be shorter.
+/// A shortened label keeps at least this many characters before the ellipsis.
+/// A full title may be shorter.
 pub const LABEL_MIN: usize = 12;
 /// Resting labels on the fitted graph. Hover, selection, and zoom can show more.
 pub const REST_LABELS: usize = 38;
@@ -555,27 +556,140 @@ pub fn place_labels_limited(
             shown += 1;
         }
     }
+    // Hubs are named even when the centre is full. Hide a lower-priority
+    // neighbour label to make a readable slot beside the hub.
+    for i in 0..n {
+        if out[i].is_some() || !required_label(&texts[i]) {
+            continue;
+        }
+        if let Some(label) = place_hub_by_hiding_neighbor(
+            i, screen, radii, texts, degrees, width, height, char_w, blocked, edges, &mut out,
+        ) {
+            out[i] = Some(label);
+        }
+    }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_hub_by_hiding_neighbor(
+    index: usize,
+    screen: &[Point],
+    radii: &[f32],
+    texts: &[String],
+    degrees: &[usize],
+    width: f32,
+    height: f32,
+    char_w: f32,
+    blocked: &[Rect],
+    edges: &[(f32, f32, f32, f32)],
+    out: &mut [Option<PlacedLabel>],
+) -> Option<PlacedLabel> {
+    let forms = readable_forms(&texts[index]);
+    for form in &forms {
+        let mut slots = label_slots(screen[index].x, screen[index].y, radii[index], form, char_w);
+        slots.extend(label_slots_far(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        ));
+        for cand in slots {
+            let others: Vec<Rect> = out
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != index)
+                .filter_map(|(_, label)| label.as_ref().map(|label| label.rect))
+                .collect();
+            if !label_blocked(
+                cand, screen, radii, index, &others, blocked, edges, width, height,
+            ) {
+                return Some(PlacedLabel {
+                    rect: cand,
+                    text: form.clone(),
+                });
+            }
+            // Hide one lower-priority label that is the only thing in the way.
+            let blocker = out.iter().enumerate().find(|(j, label)| {
+                *j != index
+                    && !required_label(&texts[*j])
+                    && degrees[*j] < degrees[index]
+                    && label.as_ref().is_some_and(|label| {
+                        rects_overlap(halo_rect(cand), halo_rect(label.rect), 2.0)
+                    })
+            });
+            let Some((hide, _)) = blocker else {
+                continue;
+            };
+            let kept: Vec<Rect> = out
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != index && *j != hide)
+                .filter_map(|(_, label)| label.as_ref().map(|label| label.rect))
+                .collect();
+            if label_blocked(
+                cand, screen, radii, index, &kept, blocked, edges, width, height,
+            ) {
+                continue;
+            }
+            out[hide] = None;
+            return Some(PlacedLabel {
+                rect: cand,
+                text: form.clone(),
+            });
+        }
+    }
+    None
 }
 
 fn required_label(text: &str) -> bool {
     text == "Mimir" || text == "Team workflow"
 }
 
-/// Full label first, then shorter forms that are still readable.
+/// Full label first, then shorter forms that keep at least 12 characters
+/// before the ellipsis. The resting label stays within 28 characters.
 pub fn readable_forms(text: &str) -> Vec<String> {
-    let mut forms = vec![text.to_string()];
+    let mut forms = Vec::new();
+    let full = if text.chars().count() <= LABEL_LIMIT {
+        text.to_string()
+    } else {
+        shorten_keep(text, LABEL_LIMIT - 1)
+    };
+    forms.push(full);
     let len = text.chars().count();
-    for limit in [18usize, LABEL_MIN] {
-        if len <= limit {
+    for keep in [18usize, LABEL_MIN] {
+        if len <= keep {
             continue;
         }
-        let shorter = shorten_to(text, limit);
-        if shorter.chars().count() >= LABEL_MIN && !forms.iter().any(|form| form == &shorter) {
+        let shorter = shorten_keep(text, keep);
+        if kept_chars(&shorter) >= LABEL_MIN && !forms.iter().any(|form| form == &shorter) {
             forms.push(shorter);
         }
     }
     forms
+}
+
+fn shorten_keep(title: &str, keep: usize) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= keep {
+        return title.to_string();
+    }
+    let mut cut: String = chars[..keep.min(chars.len())].iter().collect();
+    while cut.ends_with(' ') {
+        cut.pop();
+    }
+    cut.push('…');
+    cut
+}
+
+fn kept_chars(label: &str) -> usize {
+    label.trim_end_matches('…').chars().count()
+}
+
+/// True when a drawn label is the full title or keeps 12 characters before the ellipsis.
+pub fn label_is_readable(label: &str, title: &str) -> bool {
+    label == title || kept_chars(label) >= LABEL_MIN
 }
 
 pub fn label_slots(x: f32, y: f32, radius: f32, text: &str, char_w: f32) -> Vec<Rect> {
