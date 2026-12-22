@@ -3163,6 +3163,19 @@ impl Shell {
         }
     }
 
+    fn mouse_exit(
+        &mut self,
+        _event: &gpui::MouseExitEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Overlay::Graph { board, .. }) = &mut self.overlay
+            && board.hover.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.graph_mouse_move(event) {
             cx.notify();
@@ -5995,6 +6008,9 @@ impl Shell {
         let sx = event.position.x / px(1.);
         let sy = event.position.y / px(1.);
         board.zoom_at(factor, sx, sy);
+        // Zoom moves nodes under the pointer. Keep the panel only if that
+        // point is still on a node, and never leave a stale hover behind.
+        board.hover = board.node_at(sx, sy).map(str::to_string);
         true
     }
 
@@ -8337,6 +8353,7 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_exit(cx.listener(Self::mouse_exit))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .size_full()
