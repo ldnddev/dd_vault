@@ -312,6 +312,12 @@ impl GraphBoard {
         }
     }
 
+    /// Put a dragged node back where the drag started. A pin already on that
+    /// node stays; the cancelled move does not create one.
+    pub fn cancel_node_drag(&mut self, path: &str, origin: (f32, f32)) {
+        self.move_node_world(path, origin.0, origin.1);
+    }
+
     pub fn move_node_screen(&mut self, path: &str, dx: f32, dy: f32) {
         let zoom = self.zoom.max(0.01);
         if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
@@ -1274,6 +1280,26 @@ mod tests {
             board.world_to_screen(board.nodes[1].x, board.nodes[1].y),
             other
         );
+    }
+
+    #[test]
+    fn cancelling_a_drag_restores_the_start_and_does_not_pin() {
+        let mut board = GraphBoard::from_graph(&linked());
+        let origin = (board.nodes[0].x, board.nodes[0].y);
+        let other = (board.nodes[1].x, board.nodes[1].y);
+        board.move_node_screen("notes/a.md", 48.0, -24.0);
+        assert_ne!((board.nodes[0].x, board.nodes[0].y), origin);
+        board.cancel_node_drag("notes/a.md", origin);
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), origin);
+        assert_eq!((board.nodes[1].x, board.nodes[1].y), other);
+        assert!(!board.pinned.contains("notes/a.md"));
+
+        board.pin_path("notes/a.md");
+        let pinned_at = (board.nodes[0].x, board.nodes[0].y);
+        board.move_node_screen("notes/a.md", -30.0, 18.0);
+        board.cancel_node_drag("notes/a.md", pinned_at);
+        assert_eq!((board.nodes[0].x, board.nodes[0].y), pinned_at);
+        assert!(board.pinned.contains("notes/a.md"));
     }
 
     #[test]

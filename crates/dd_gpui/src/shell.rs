@@ -406,6 +406,9 @@ pub struct Shell {
     scroll_drag: Option<ScrollDrag>,
     graph_press: Option<GraphPress>,
     graph_cancel_up: bool,
+    /// Node and start position of a drag cancelled with Escape. Held until
+    /// the button comes up so a later move or release cannot commit it.
+    graph_cancel_hold: Option<(String, f32, f32)>,
     tree_port: ScrollPort,
     notes_port: ScrollPort,
     preview_port: ScrollPort,
@@ -788,6 +791,7 @@ impl Shell {
             scroll_drag: None,
             graph_press: None,
             graph_cancel_up: false,
+            graph_cancel_hold: None,
             tree_port: ScrollPort::new(),
             notes_port: ScrollPort::new(),
             preview_port: ScrollPort::new(),
@@ -5760,6 +5764,8 @@ impl Shell {
     fn open_graph(&mut self) {
         self.leader = Leader::None;
         self.graph_press = None;
+        self.graph_cancel_up = false;
+        self.graph_cancel_hold = None;
         let Some(index) = self.open.as_ref().and_then(|open| open.index.as_ref()) else {
             self.status = Some("Index is not ready".into());
             return;
@@ -5908,6 +5914,12 @@ impl Shell {
         let Some(Overlay::Graph { board, .. }) = &self.overlay else {
             return false;
         };
+        if let Some((path, x, y)) = self.graph_cancel_hold.clone() {
+            if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                board.cancel_node_drag(&path, (x, y));
+            }
+            return true;
+        }
         let x = event.position.x / px(1.);
         let y = event.position.y / px(1.);
         let hit = board.node_at(x, y).map(str::to_string);
@@ -5934,6 +5946,12 @@ impl Shell {
     fn graph_mouse_move(&mut self, event: &MouseMoveEvent) -> bool {
         let x = event.position.x / px(1.);
         let y = event.position.y / px(1.);
+        if let Some((path, origin_x, origin_y)) = self.graph_cancel_hold.clone() {
+            if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                board.cancel_node_drag(&path, (origin_x, origin_y));
+            }
+            return true;
+        }
         if self.graph_press.is_none() {
             let Some(Overlay::Graph { board, .. }) = &mut self.overlay else {
                 return false;
@@ -5980,6 +5998,14 @@ impl Shell {
     }
 
     fn graph_mouse_up(&mut self) -> bool {
+        if let Some((path, x, y)) = self.graph_cancel_hold.take() {
+            if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                board.cancel_node_drag(&path, (x, y));
+            }
+            self.graph_cancel_up = false;
+            self.graph_press = None;
+            return matches!(self.overlay, Some(Overlay::Graph { .. }));
+        }
         if self.graph_cancel_up {
             self.graph_cancel_up = false;
             self.graph_press = None;
@@ -6026,14 +6052,21 @@ impl Shell {
         if press.key == "escape" || press.key == "Escape" || press.key == "esc" {
             if let Some(drag) = self.graph_press.take() {
                 if drag.moved
-                    && let (Some(path), Some((x, y))) = (drag.hit, drag.origin)
+                    && let (Some(path), Some((x, y))) = (drag.hit.clone(), drag.origin)
                     && let Some(Overlay::Graph { board, .. }) = &mut self.overlay
                 {
-                    board.move_node_world(&path, x, y);
+                    board.cancel_node_drag(&path, (x, y));
+                    self.graph_cancel_hold = Some((path, x, y));
                 }
                 // The button may still be down. The matching release must not
                 // pin the node or close the graph.
                 self.graph_cancel_up = true;
+                return;
+            }
+            if let Some((path, x, y)) = self.graph_cancel_hold.clone() {
+                if let Some(Overlay::Graph { board, .. }) = &mut self.overlay {
+                    board.cancel_node_drag(&path, (x, y));
+                }
                 return;
             }
             self.overlay = None;
@@ -8366,6 +8399,7 @@ impl Render for Shell {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_exit(cx.listener(Self::mouse_exit))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .size_full()
             .relative()
