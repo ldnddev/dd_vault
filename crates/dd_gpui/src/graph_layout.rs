@@ -7,7 +7,7 @@ pub const MAX_DIAMETER: f32 = 26.0;
 pub const LABEL_LIMIT: usize = 28;
 /// A shortened label keeps at least this many characters before the ellipsis.
 /// A full title may be shorter.
-pub const LABEL_MIN: usize = 12;
+pub const LABEL_MIN: usize = 18;
 /// Resting labels on the fitted graph. Hover, selection, and zoom can show more.
 pub const REST_LABELS: usize = 38;
 pub const LABEL_LINE_H: f32 = 17.0;
@@ -498,10 +498,11 @@ pub fn place_labels_limited(
     limit: usize,
 ) -> Vec<Option<PlacedLabel>> {
     let n = screen.len();
+    let hubs = top_hubs(degrees);
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
-        required_label(&texts[b])
-            .cmp(&required_label(&texts[a]))
+        hubs.contains(&b)
+            .cmp(&hubs.contains(&a))
             .then(degrees[b].cmp(&degrees[a]))
             .then(a.cmp(&b))
     });
@@ -512,14 +513,21 @@ pub fn place_labels_limited(
         if texts[i].is_empty() {
             continue;
         }
-        let required = required_label(&texts[i]);
+        let required = hubs.contains(&i);
         if shown >= limit && !required {
             continue;
         }
         let forms = readable_forms(&texts[i]);
         let mut chosen = None;
+        // Hubs try the eight positions beside the node before any farther slot.
         'forms: for form in &forms {
-            for cand in label_slots(screen[i].x, screen[i].y, radii[i], form, char_w) {
+            let slots = if required {
+                label_candidates_with_width(screen[i].x, screen[i].y, radii[i], form, char_w)
+                    .to_vec()
+            } else {
+                label_slots(screen[i].x, screen[i].y, radii[i], form, char_w)
+            };
+            for cand in slots {
                 if label_blocked(
                     cand, screen, radii, i, &placed, blocked, edges, width, height,
                 ) {
@@ -558,17 +566,24 @@ pub fn place_labels_limited(
     }
     // Hubs are named even when the centre is full. Hide a lower-priority
     // neighbour label to make a readable slot beside the hub.
-    for i in 0..n {
-        if out[i].is_some() || !required_label(&texts[i]) {
+    for &i in &hubs {
+        if out[i].is_some() {
             continue;
         }
         if let Some(label) = place_hub_by_hiding_neighbor(
-            i, screen, radii, texts, degrees, width, height, char_w, blocked, edges, &mut out,
+            i, screen, radii, texts, degrees, width, height, char_w, blocked, edges, &hubs,
+            &mut out,
         ) {
             out[i] = Some(label);
         }
     }
     out
+}
+
+fn top_hubs(degrees: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..degrees.len()).collect();
+    order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then(a.cmp(&b)));
+    order.into_iter().take(2).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,11 +598,26 @@ fn place_hub_by_hiding_neighbor(
     char_w: f32,
     blocked: &[Rect],
     edges: &[(f32, f32, f32, f32)],
+    hubs: &[usize],
     out: &mut [Option<PlacedLabel>],
 ) -> Option<PlacedLabel> {
     let forms = readable_forms(&texts[index]);
     for form in &forms {
-        let mut slots = label_slots(screen[index].x, screen[index].y, radii[index], form, char_w);
+        let mut slots = label_candidates_with_width(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        )
+        .to_vec();
+        slots.extend(label_slots(
+            screen[index].x,
+            screen[index].y,
+            radii[index],
+            form,
+            char_w,
+        ));
         slots.extend(label_slots_far(
             screen[index].x,
             screen[index].y,
@@ -613,8 +643,8 @@ fn place_hub_by_hiding_neighbor(
             // Hide one lower-priority label that is the only thing in the way.
             let blocker = out.iter().enumerate().find(|(j, label)| {
                 *j != index
-                    && !required_label(&texts[*j])
-                    && degrees[*j] < degrees[index]
+                    && !hubs.contains(j)
+                    && degrees[*j] <= degrees[index]
                     && label.as_ref().is_some_and(|label| {
                         rects_overlap(halo_rect(cand), halo_rect(label.rect), 2.0)
                     })
@@ -643,12 +673,8 @@ fn place_hub_by_hiding_neighbor(
     None
 }
 
-fn required_label(text: &str) -> bool {
-    text == "Mimir" || text == "Team workflow"
-}
-
-/// Full label first, then shorter forms that keep at least 12 characters
-/// before the ellipsis. The resting label stays within 28 characters.
+/// Full label first, then a shorter form that stays readable.
+/// Cuts shorter than 18 characters are treated as stubs and are not drawn.
 pub fn readable_forms(text: &str) -> Vec<String> {
     let mut forms = Vec::new();
     let full = if text.chars().count() <= LABEL_LIMIT {
@@ -658,11 +684,8 @@ pub fn readable_forms(text: &str) -> Vec<String> {
     };
     forms.push(full);
     let len = text.chars().count();
-    for keep in [18usize, LABEL_MIN] {
-        if len <= keep {
-            continue;
-        }
-        let shorter = shorten_keep(text, keep);
+    if len > LABEL_MIN {
+        let shorter = shorten_keep(text, LABEL_MIN);
         if kept_chars(&shorter) >= LABEL_MIN && !forms.iter().any(|form| form == &shorter) {
             forms.push(shorter);
         }

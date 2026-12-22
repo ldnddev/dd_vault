@@ -939,7 +939,9 @@ mod tests {
             "GitHub ldnddev/team archive and notes",
         ));
         assert!(
-            forms.iter().all(|form| form.chars().count() >= 12),
+            forms.iter().all(|form| {
+                !form.ends_with('…') || form.trim_end_matches('…').chars().count() >= 18
+            }),
             "{forms:?}"
         );
         assert!(forms[0].chars().count() <= 28, "{}", forms[0]);
@@ -947,7 +949,7 @@ mod tests {
             forms
                 .iter()
                 .filter(|form| form.ends_with('…'))
-                .all(|form| form.trim_end_matches('…').chars().count() >= 12),
+                .all(|form| form.trim_end_matches('…').chars().count() >= 18),
             "{forms:?}"
         );
 
