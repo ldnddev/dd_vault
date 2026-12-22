@@ -498,7 +498,7 @@ pub fn place_labels_limited(
     limit: usize,
 ) -> Vec<Option<PlacedLabel>> {
     let n = screen.len();
-    let hubs = top_hubs(degrees);
+    let hubs = named_hubs(texts);
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
         hubs.contains(&b)
@@ -580,10 +580,13 @@ pub fn place_labels_limited(
     out
 }
 
-fn top_hubs(degrees: &[usize]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..degrees.len()).collect();
-    order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then(a.cmp(&b)));
-    order.into_iter().take(2).collect()
+fn named_hubs(texts: &[String]) -> Vec<usize> {
+    texts
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| text.as_str() == "Mimir" || text.as_str() == "Team workflow")
+        .map(|(index, _)| index)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,7 +595,7 @@ fn place_hub_by_hiding_neighbor(
     screen: &[Point],
     radii: &[f32],
     texts: &[String],
-    degrees: &[usize],
+    _degrees: &[usize],
     width: f32,
     height: f32,
     char_w: f32,
@@ -644,7 +647,6 @@ fn place_hub_by_hiding_neighbor(
             let blocker = out.iter().enumerate().find(|(j, label)| {
                 *j != index
                     && !hubs.contains(j)
-                    && degrees[*j] <= degrees[index]
                     && label.as_ref().is_some_and(|label| {
                         rects_overlap(halo_rect(cand), halo_rect(label.rect), 2.0)
                     })

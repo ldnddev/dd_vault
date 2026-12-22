@@ -546,7 +546,8 @@ impl GraphBoard {
     fn hover_panel_rect(&self, path: &str) -> crate::graph_layout::Rect {
         let links = self.neighbors(path).len();
         let rows = 1 + links.min(8) + usize::from(links > 8);
-        let h = 12.0 + rows as f32 * 18.0;
+        // The side panel uses the window line height, not the 18 px label row.
+        let h = 16.0 + rows as f32 * 20.0;
         crate::graph_layout::Rect {
             x: (self.view_w - 12.0 - 220.0).max(0.0),
             y: 36.0,
@@ -580,6 +581,9 @@ impl GraphBoard {
             {
                 labels[index] = None;
                 label_texts[index] = None;
+                // Prefer another readable slot over leaving the title hidden,
+                // and never leave a label under the side panel.
+                self.place_clear_of_panel(index, screen, radii, blocked, labels, label_texts);
             }
         }
         if labels[focus_index].is_some() {
@@ -627,6 +631,62 @@ impl GraphBoard {
                 }
                 labels[focus_index] = Some(cand);
                 label_texts[focus_index] = Some(form);
+                return;
+            }
+        }
+    }
+
+    fn place_clear_of_panel(
+        &self,
+        index: usize,
+        screen: &[Point],
+        radii: &[f32],
+        blocked: &[crate::graph_layout::Rect],
+        labels: &mut [Option<crate::graph_layout::Rect>],
+        label_texts: &mut [Option<String>],
+    ) {
+        let edges: Vec<(f32, f32, f32, f32)> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let a = self.nodes.iter().position(|node| node.path == edge.src)?;
+                let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
+                Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
+            })
+            .collect();
+        let occupied: Vec<crate::graph_layout::Rect> = labels.iter().flatten().copied().collect();
+        let short = shorten_label(&self.nodes[index].title);
+        for form in readable_forms(&short) {
+            let mut slots = label_slots(
+                screen[index].x,
+                screen[index].y,
+                radii[index],
+                &form,
+                self.char_w,
+            );
+            slots.extend(label_slots_far(
+                screen[index].x,
+                screen[index].y,
+                radii[index],
+                &form,
+                self.char_w,
+            ));
+            for cand in slots {
+                if label_blocked(
+                    cand,
+                    screen,
+                    radii,
+                    index,
+                    &occupied,
+                    blocked,
+                    &edges,
+                    self.view_w,
+                    self.view_h,
+                ) {
+                    continue;
+                }
+                labels[index] = Some(cand);
+                label_texts[index] = Some(form);
                 return;
             }
         }
@@ -1167,6 +1227,84 @@ mod tests {
     }
 
     #[test]
+    fn named_hubs_are_labeled_even_when_other_notes_have_more_links() {
+        let mut nodes = vec![
+            GraphNode {
+                path: "README.md".into(),
+                title: "Mimir".into(),
+                folder: String::new(),
+                tags: Vec::new(),
+            },
+            GraphNode {
+                path: "rules/team-workflow.md".into(),
+                title: "Team workflow".into(),
+                folder: "rules".into(),
+                tags: Vec::new(),
+            },
+        ];
+        for index in 0..18 {
+            nodes.push(GraphNode {
+                path: format!("notes/{index}.md"),
+                title: format!("Neighbour note {index}"),
+                folder: "notes".into(),
+                tags: Vec::new(),
+            });
+        }
+        let mut edges = Vec::new();
+        // Two other notes outrank Mimir and Team workflow by link count.
+        for hub in [2usize, 3] {
+            for index in 4..20 {
+                edges.push(GraphEdge {
+                    src: format!("notes/{}.md", hub - 2),
+                    dst: format!("notes/{}.md", index - 2),
+                    count: 1,
+                });
+            }
+        }
+        edges.push(GraphEdge {
+            src: "README.md".into(),
+            dst: "notes/0.md".into(),
+            count: 1,
+        });
+        edges.push(GraphEdge {
+            src: "rules/team-workflow.md".into(),
+            dst: "notes/1.md".into(),
+            count: 1,
+        });
+        let graph = NoteGraph { nodes, edges };
+        let mut board = GraphBoard::from_graph(&graph);
+        board.fit_to(1100.0, 760.0);
+        let mimir = board
+            .nodes
+            .iter()
+            .find(|node| node.title == "Mimir")
+            .unwrap();
+        let team = board
+            .nodes
+            .iter()
+            .find(|node| node.title == "Team workflow")
+            .unwrap();
+        let busiest = board.nodes.iter().map(|node| node.degree).max().unwrap();
+        assert!(mimir.degree < busiest, "Mimir degree {}", mimir.degree);
+        assert!(team.degree < busiest, "Team degree {}", team.degree);
+        let paint = board.paint("");
+        for title in ["Mimir", "Team workflow"] {
+            let node = paint.nodes.iter().find(|node| node.title == title).unwrap();
+            let label = node
+                .label
+                .as_ref()
+                .unwrap_or_else(|| panic!("{title} unlabeled"));
+            assert_eq!(label.text, title);
+        }
+        let shown = paint
+            .nodes
+            .iter()
+            .filter(|node| node.label.is_some())
+            .count();
+        assert!(shown <= crate::graph_layout::REST_LABELS + 2, "{shown}");
+    }
+
+    #[test]
     fn hover_labels_stay_clear_of_the_side_panel() {
         let mut board = GraphBoard::from_graph(&sample(12));
         board.fit_to(1100.0, 760.0);
@@ -1186,6 +1324,79 @@ mod tests {
             assert!(
                 !crate::graph_layout::rects_overlap(rect, panel, 0.0),
                 "{} sits under the hover panel",
+                label.text
+            );
+        }
+    }
+
+    #[test]
+    fn a_tall_hover_panel_does_not_cover_a_label() {
+        let mut nodes = vec![GraphNode {
+            path: "hub.md".into(),
+            title: "Centre hub".into(),
+            folder: String::new(),
+            tags: Vec::new(),
+        }];
+        let mut edges = Vec::new();
+        for index in 0..14 {
+            nodes.push(GraphNode {
+                path: format!("notes/{index}.md"),
+                title: if index == 0 {
+                    "ProjectScope design brief".into()
+                } else {
+                    format!("Linked note {index}")
+                },
+                folder: "notes".into(),
+                tags: Vec::new(),
+            });
+            edges.push(GraphEdge {
+                src: "hub.md".into(),
+                dst: format!("notes/{index}.md"),
+                count: 1,
+            });
+        }
+        let mut board = GraphBoard::from_graph(&NoteGraph { nodes, edges });
+        board.fit_to(1100.0, 760.0);
+        // Park the long title where a tall side panel is drawn.
+        let (x, y) = board.screen_to_world(980.0, 150.0);
+        if let Some(node) = board
+            .nodes
+            .iter_mut()
+            .find(|node| node.title == "ProjectScope design brief")
+        {
+            node.x = x;
+            node.y = y;
+        }
+        board.hover = Some("hub.md".into());
+        let paint = board.paint("");
+        let links = 14usize;
+        let rows = 1 + links.min(8) + 1;
+        let drawn = crate::graph_layout::Rect {
+            x: 1100.0 - 12.0 - 220.0,
+            y: 36.0,
+            w: 220.0,
+            h: 16.0 + rows as f32 * 20.0,
+        };
+        let panel = board.hover_panel_rect("hub.md");
+        assert!(
+            panel.h + 0.5 >= drawn.h,
+            "blocked panel {} shorter than drawn {}",
+            panel.h,
+            drawn.h
+        );
+        for node in &paint.nodes {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let rect = crate::graph_layout::Rect {
+                x: label.x,
+                y: label.y,
+                w: label.w,
+                h: label.h,
+            };
+            assert!(
+                !crate::graph_layout::rects_overlap(rect, drawn, 2.0),
+                "{} sits under the drawn side panel",
                 label.text
             );
         }
