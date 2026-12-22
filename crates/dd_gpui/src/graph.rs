@@ -6,8 +6,9 @@
 use dd_vault_core::{GraphEdge, NoteGraph};
 
 use crate::graph_layout::{
-    CHAR_W, Point, ZOOM_MAX, ZOOM_MIN, degrees, fit_view, label_blocked, label_slots,
-    label_slots_far, layout_force, node_radius, place_labels_blocked, shorten_label,
+    CHAR_W, Point, REST_LABELS, ZOOM_MAX, ZOOM_MIN, degrees, fit_view, label_blocked, label_slots,
+    label_slots_far, layout_force, node_radius, place_labels_limited, readable_forms,
+    shorten_label,
 };
 
 /// One link, already in screen pixels, from the center of one node to another.
@@ -356,7 +357,23 @@ impl GraphBoard {
             .map(|path| self.hover_panel_rect(path))
             .into_iter()
             .collect::<Vec<_>>();
-        let placed = place_labels_blocked(
+        let edges: Vec<(f32, f32, f32, f32)> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let a = self.nodes.iter().position(|node| node.path == edge.src)?;
+                let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
+                Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
+            })
+            .collect();
+        // The fitted view keeps a mockup-sized set of labels. Zooming in
+        // unlocks the view, and then more labels may appear.
+        let limit = if self.view_locked {
+            usize::MAX
+        } else {
+            REST_LABELS
+        };
+        let placed = place_labels_limited(
             &screen,
             &radii,
             &shorts,
@@ -365,6 +382,8 @@ impl GraphBoard {
             self.view_h,
             self.char_w,
             &blocked,
+            &edges,
+            limit,
         );
         let mut labels: Vec<Option<crate::graph_layout::Rect>> = placed
             .iter()
@@ -490,16 +509,26 @@ impl GraphBoard {
             labels.iter().flatten().copied().collect();
         for index in order {
             let short = shorten_label(&self.nodes[index].title);
-            let shown = if index == focus_index {
-                self.nodes[index].title.clone()
+            let forms = if index == focus_index {
+                let mut forms = vec![self.nodes[index].title.clone()];
+                for form in readable_forms(&short) {
+                    if !forms.iter().any(|item| item == &form) {
+                        forms.push(form);
+                    }
+                }
+                forms
             } else {
-                short
+                readable_forms(&short)
             };
-            let mut forms = vec![shown.clone()];
-            let shorter = shorten_label(&shown);
-            if shorter != shown {
-                forms.push(shorter);
-            }
+            let edges: Vec<(f32, f32, f32, f32)> = self
+                .edges
+                .iter()
+                .filter_map(|edge| {
+                    let a = self.nodes.iter().position(|node| node.path == edge.src)?;
+                    let b = self.nodes.iter().position(|node| node.path == edge.dst)?;
+                    Some((screen[a].x, screen[a].y, screen[b].x, screen[b].y))
+                })
+                .collect();
             'forms: for form in forms {
                 let mut slots = label_slots(
                     screen[index].x,
@@ -523,6 +552,7 @@ impl GraphBoard {
                         index,
                         &occupied,
                         blocked,
+                        &edges,
                         self.view_w,
                         self.view_h,
                     ) {
@@ -789,8 +819,8 @@ mod tests {
         let max_x = board.nodes.iter().map(|n| n.x).fold(f32::MIN, f32::max);
         let min_y = board.nodes.iter().map(|n| n.y).fold(f32::MAX, f32::min);
         let max_y = board.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
-        assert!(max_x - min_x <= 821.0, "{}", max_x - min_x);
-        assert!(max_y - min_y <= 821.0, "{}", max_y - min_y);
+        assert!(max_x - min_x <= 801.0, "{}", max_x - min_x);
+        assert!(max_y - min_y <= 501.0, "{}", max_y - min_y);
     }
 
     #[test]
@@ -893,6 +923,102 @@ mod tests {
             board.fit_to(1100.0, 760.0);
             assert_eq!(board.nodes.len(), filtered.nodes.len());
             assert!(board.nodes.iter().all(|node| node.x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn fitted_full_graph_keeps_the_previous_on_screen_size() {
+        let mut board = GraphBoard::from_graph(&sample(65));
+        board.fit_to(1100.0, 760.0);
+        assert!(
+            (1.10..=1.30).contains(&board.zoom),
+            "fitted zoom {}",
+            board.zoom
+        );
+        let mut one = GraphBoard::from_graph(&sample(1));
+        one.fit_to(1100.0, 760.0);
+        assert!(one.zoom <= 1.0, "{}", one.zoom);
+    }
+
+    #[test]
+    fn resting_labels_stay_readable_and_clear_of_links() {
+        let forms = crate::graph_layout::readable_forms(&shorten_label(
+            "GitHub ldnddev/team archive and notes",
+        ));
+        assert!(
+            forms.iter().all(|form| form.chars().count() >= 12),
+            "{forms:?}"
+        );
+        assert!(forms[0].chars().count() <= 28, "{}", forms[0]);
+
+        let graph = NoteGraph {
+            nodes: (0..24)
+                .map(|index| GraphNode {
+                    path: format!("notes/{index}.md"),
+                    title: if index == 0 {
+                        "Mimir".into()
+                    } else if index == 1 {
+                        "Team workflow".into()
+                    } else {
+                        format!("Long note title number {index} extra")
+                    },
+                    folder: "notes".into(),
+                    tags: Vec::new(),
+                })
+                .collect(),
+            edges: (2..24)
+                .flat_map(|index| {
+                    [
+                        GraphEdge {
+                            src: "notes/0.md".into(),
+                            dst: format!("notes/{index}.md"),
+                            count: 1,
+                        },
+                        GraphEdge {
+                            src: "notes/1.md".into(),
+                            dst: format!("notes/{index}.md"),
+                            count: 1,
+                        },
+                    ]
+                })
+                .collect(),
+        };
+        let mut board = GraphBoard::from_graph(&graph);
+        board.fit_to(1100.0, 760.0);
+        let paint = board.paint("");
+        let shown = paint
+            .nodes
+            .iter()
+            .filter(|node| node.label.is_some())
+            .count();
+        assert!(shown <= crate::graph_layout::REST_LABELS, "{shown}");
+        for node in &paint.nodes {
+            let Some(label) = &node.label else {
+                continue;
+            };
+            let shortened = label.text.ends_with('…');
+            if shortened {
+                assert!(
+                    label.text.chars().count() >= 12,
+                    "{} shortened too far",
+                    label.text
+                );
+            }
+            let rect = crate::graph_layout::Rect {
+                x: label.x,
+                y: label.y,
+                w: label.w,
+                h: label.h,
+            };
+            for edge in &paint.edges {
+                assert!(
+                    !crate::graph_layout::segment_hits_rect(
+                        edge.x1, edge.y1, edge.x2, edge.y2, rect
+                    ),
+                    "{} sits on a link",
+                    label.text
+                );
+            }
         }
     }
 
