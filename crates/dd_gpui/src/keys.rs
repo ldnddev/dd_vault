@@ -234,6 +234,22 @@ fn eq_ascii(key: &str, letter: &str) -> bool {
     key.eq_ignore_ascii_case(letter)
 }
 
+/// Shift+0, as the desktop window actually delivers it.
+///
+/// On X11 a US layout reports Shift+0 as key `)` and clears the Shift flag,
+/// because GPUI only keeps Shift for letters. Other layouts report a different
+/// shifted character. `shifted_zero` is that layout's Shift+0 character.
+pub fn is_unpin_all(press: KeyPress<'_>, shifted_zero: Option<&str>) -> bool {
+    let typed = press.key_char.unwrap_or(press.key);
+    if press.key == "0" || typed == "0" {
+        return press.shift || press.key == ")";
+    }
+    if press.key == ")" || typed == ")" {
+        return true;
+    }
+    shifted_zero.is_some_and(|symbol| press.key == symbol || typed == symbol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +261,40 @@ mod tests {
             control,
             shift: false,
         }
+    }
+
+    #[test]
+    fn shift_zero_matches_the_key_the_window_receives() {
+        // X11 US layout: GPUI reports Shift+0 as ")" and clears Shift.
+        let us = KeyPress {
+            key: ")",
+            key_char: Some(")"),
+            control: false,
+            shift: false,
+        };
+        assert!(is_unpin_all(us, Some(")")));
+        let kept = KeyPress {
+            key: "0",
+            key_char: Some("0"),
+            control: false,
+            shift: true,
+        };
+        assert!(is_unpin_all(kept, Some(")")));
+        let german = KeyPress {
+            key: "=",
+            key_char: Some("="),
+            control: false,
+            shift: false,
+        };
+        assert!(is_unpin_all(german, Some("=")));
+        assert!(!is_unpin_all(german, Some(")")));
+        let plain_zero = KeyPress {
+            key: "0",
+            key_char: Some("0"),
+            control: false,
+            shift: false,
+        };
+        assert!(!is_unpin_all(plain_zero, Some(")")));
     }
 
     #[test]

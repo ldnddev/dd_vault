@@ -445,6 +445,8 @@ pub struct Shell {
     /// Shown when the finder has no rows: Indexing, No matches, or Search unavailable.
     finder_empty: &'static str,
     measured_mono: String,
+    /// Character produced by Shift+0 on the current keyboard layout.
+    shifted_zero: Option<String>,
     body_cols: u16,
     tree_px: f32,
     /// A divider drag this visit. The overlay stays off until focus or the width changes.
@@ -821,6 +823,7 @@ impl Shell {
             settings_selected: 0,
             finder_empty: "No matches",
             measured_mono: String::new(),
+            shifted_zero: layout_shift_zero(),
             body_cols: 120,
             tree_px: 0.,
             tree_hold: false,
@@ -6039,7 +6042,7 @@ impl Shell {
             self.save_graph_pins();
             return;
         }
-        if press.shift && press.key == "0" {
+        if crate::keys::is_unpin_all(press, self.shifted_zero.as_deref()) {
             let has_pins = matches!(
                 &self.overlay,
                 Some(Overlay::Graph { board, .. }) if !board.pinned.is_empty()
@@ -10316,6 +10319,42 @@ fn typed_char(press: KeyPress<'_>) -> Option<char> {
         return None;
     }
     Some(ch)
+}
+
+fn layout_shift_zero() -> Option<String> {
+    let output = std::process::Command::new("xmodmap")
+        .arg("-pke")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let Some(rest) = line.split('=').nth(1) else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(base) = parts.next() else {
+            continue;
+        };
+        let Some(shifted) = parts.next() else {
+            continue;
+        };
+        if base == "0" {
+            return Some(keysym_char(shifted));
+        }
+    }
+    None
+}
+
+fn keysym_char(name: &str) -> String {
+    match name {
+        "parenright" => ")".into(),
+        "equal" => "=".into(),
+        "plus" => "+".into(),
+        "slash" => "/".into(),
+        "exclam" => "!".into(),
+        other if other.chars().count() == 1 => other.into(),
+        other => other.into(),
+    }
 }
 
 fn eq_key(key: &str, letter: &str) -> bool {
